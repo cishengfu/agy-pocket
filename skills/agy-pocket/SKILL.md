@@ -1,11 +1,16 @@
 ---
 name: agy-pocket
-description: 使用随身哈基米（AGY Pocket）初始化个人清单、把 Antigravity 配置/插件/记忆加密打包到 U 盘、检查状态或执行异机降临与借机清痕还原。
+description: 使用随身哈基米（AGY Pocket）打开侧边栏 U 盘控制中心、初始化个人清单、把 Antigravity 配置/插件/记忆加密打包到 U 盘、检查状态或执行异机降临与借机清痕还原。
 ---
 
 # 随身哈基米 · AGY Pocket 技能指引
 
-当用户希望把自己的 Google Antigravity 环境（记忆、插件、客户端设置、MCP 配置、冷备规则与汉化套件）同步到 U 盘，或在异机执行降临/清痕时使用本技能。
+当用户希望通过侧边栏控制 U 盘同步、或把 Google Antigravity 环境（记忆、插件、客户端设置、MCP 配置、冷备规则与汉化套件）同步到 U 盘，或在异机执行降临/清痕时使用本技能。
+
+## 侧边栏与 MCP 工具
+
+- `pocket_panel`：打开「随身哈基米 · U盘控制中心」可视化面板（同时提供左侧全局栏「随身哈基米」与右侧分屏 `+` 菜单入口），支持自动检测 U 盘插拔、提示未插盘、差异体检、Windows DPAPI 安全记住主口令、一键加密更新、出门前只读验包、清单勾选与安全弹出 U 盘。
+- `pocket_status`：只读查询当前 U 盘插入状态、上次打包时间、本机未同步改动、借机锁定态与借机增量包数量（绝不返回口令或密钥）。
 
 ## 常用 CLI 命令
 
@@ -36,4 +41,5 @@ description: 使用随身哈基米（AGY Pocket）初始化个人清单、把 An
 ## 安全红线
 
 - **严禁将明文主口令、GitHub PAT 或 `rclone.conf` 内容写入仓库、`manifest.json`、日志或记忆账本**。
+- 本机 DPAPI 仅保存当前用户加密后的 `passphrase.dpapi.json`，严禁在工具返回或对话中输出或索要明文口令。
 - 在用户未明确确认前，**不要对真实宿主目录直接执行 `descend --mode guest` 或 `clean`**；演练验证应使用隔离临时目录或测试套件 `node --test test/all.test.mjs`。

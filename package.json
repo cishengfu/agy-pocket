@@ -1,12 +1,17 @@
 {
   "name": "agy-pocket",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "private": true,
-  "description": "随身哈基米（AGY Pocket）：Google Antigravity 零依赖 U 盘随身转生与借机清痕还原引擎",
+  "description": "随身哈基米（AGY Pocket）：Google Antigravity 零依赖 U 盘随身转生与借机清痕还原引擎（含侧边栏控制面板）",
   "scripts": {
     "test": "node --test test/all.test.mjs",
+    "build:ui": "node scripts/build-ui.mjs",
     "install:plugin": "node scripts/install.mjs",
     "cli": "node scripts/cli.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "esbuild": "^0.28.2"
   }
 }

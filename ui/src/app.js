@@ -1,0 +1,855 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+
+const TABS = [
+  { id: 'sync', label: 'U 盘同步' },
+  { id: 'manifest', label: '资产清单' },
+  { id: 'verify', label: '验包与增量' },
+];
+
+const STATUS_BADGE = {
+  no_usb: { cls: 'badge-warn', text: '未检测到 U 盘' },
+  not_initialized: { cls: 'badge-accent', text: '待首次打包' },
+  fresh: { cls: 'badge-ok', text: '已是最新' },
+  changes_pending: { cls: 'badge-warn', text: '本机有新改动' },
+  stale: { cls: 'badge-warn', text: '建议刷新备份' },
+  guest_locked: { cls: 'badge-danger', text: '借机锁定态' },
+};
+
+const state = {
+  activeTab: 'sync',
+  status: null,
+  selectedDestDir: '',
+  customDestInput: '',
+  showCustomDest: false,
+  passphraseInput: '',
+  showPassphraseText: false,
+  forceManualPassphrase: false,
+  rememberPassphrase: true,
+  withRuntime: true,
+  useGhToken: true,
+  passphraseMismatch: false,
+  permissionError: null,
+  syncResult: null,
+  verifyResult: null,
+  verifyPassphraseInput: '',
+  loading: true,
+  syncing: false,
+  verifying: false,
+  savingManifest: false,
+  ejecting: false,
+  error: '',
+  toast: '',
+  toastTimer: null,
+  hydrated: false,
+  fallbackTimer: null,
+};
+
+const app = new App({ name: 'agy-pocket-panel', version: '0.2.0' }, {});
+
+function escapeHtml(raw) {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatTimeAgo(iso) {
+  if (!iso) return '从未打包';
+  const ms = Date.parse(iso);
+  if (!ms) return String(iso).slice(0, 16);
+  const diffMin = Math.max(0, Math.floor((Date.now() - ms) / 60000));
+  if (diffMin < 1) return '刚刚';
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} 小时前`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay} 天前`;
+}
+
+function extractPayload(res) {
+  if (!res) return null;
+  if (res.structuredContent && typeof res.structuredContent === 'object') {
+    return res.structuredContent;
+  }
+  const text = res.content?.[0]?.text;
+  if (typeof text === 'string' && text.trim().startsWith('{')) {
+    try {
+      return JSON.parse(text);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function showToast(msg) {
+  state.toast = msg;
+  if (state.toastTimer) clearTimeout(state.toastTimer);
+  renderToast();
+  state.toastTimer = setTimeout(() => {
+    state.toast = '';
+    renderToast();
+  }, 2800);
+}
+
+function renderToast() {
+  const el = document.getElementById('toast-box');
+  if (!el) return;
+  if (!state.toast) {
+    el.className = 'toast hidden';
+    el.textContent = '';
+  } else {
+    el.className = 'toast';
+    el.textContent = state.toast;
+  }
+}
+
+function applyHostCtx(ctx) {
+  if (!ctx) return;
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+}
+
+async function callAppTool(name, args = {}) {
+  const res = await app.callServerTool({ name, arguments: args });
+  if (res?.isError) {
+    throw new Error(res.content?.[0]?.text || `工具 ${name} 调用失败`);
+  }
+  return extractPayload(res);
+}
+
+function applyStatus(status) {
+  if (!status || typeof status !== 'object') return;
+  state.status = status;
+  state.loading = false;
+  state.error = '';
+  state.selectedDestDir = status.selectedDestDir || '';
+  state.withRuntime = status.uiState?.withRuntime !== false;
+  state.useGhToken = status.uiState?.useGhToken !== false;
+  if (status.selectedDestDir && !state.customDestInput) {
+    state.customDestInput = status.selectedDestDir;
+  }
+}
+
+async function refreshStatus(destDirOverride) {
+  state.loading = true;
+  state.error = '';
+  render();
+  try {
+    const target = destDirOverride !== undefined ? destDirOverride : state.selectedDestDir;
+    const status = await callAppTool('pocket_ui_status', target ? { destDir: target } : {});
+    applyStatus(status);
+  } catch (err) {
+    state.error = err?.message || '扫描 U 盘状态失败';
+  } finally {
+    state.loading = false;
+    render();
+  }
+}
+
+async function runSync(allowPassphraseChange = false) {
+  if (!state.selectedDestDir) {
+    showToast('请先插入 U 盘或指定目标目录');
+    return;
+  }
+  state.syncing = true;
+  state.passphraseMismatch = false;
+  state.permissionError = null;
+  state.syncResult = null;
+  render();
+
+  try {
+    const useSaved =
+      !state.forceManualPassphrase &&
+      (state.status?.hasSavedPassphrase || state.status?.hasSessionPassphrase);
+
+    const payload = await callAppTool('pocket_ui_sync', {
+      destDir: state.selectedDestDir,
+      ...(useSaved ? {} : { passphrase: state.passphraseInput }),
+      rememberPassphrase: state.rememberPassphrase,
+      withRuntime: state.withRuntime,
+      useGhToken: state.useGhToken,
+      allowPassphraseChange,
+    });
+
+    if (payload && payload.ok === false) {
+      if (payload.code === 'PASSPHRASE_MISMATCH') {
+        state.passphraseMismatch = true;
+        showToast('主口令与 U 盘已有保险箱不一致');
+      } else if (payload.code === 'PASSPHRASE_REQUIRED') {
+        state.forceManualPassphrase = true;
+        showToast('请先输入主口令');
+      } else if (payload.code === 'PERMISSION_DENIED') {
+        state.permissionError = payload;
+        showToast('U 盘目录权限不足，请先执行一次管理员授权命令');
+      } else {
+        showToast(payload.message || '同步未完成');
+      }
+      return;
+    }
+
+    state.syncResult = payload;
+    state.passphraseInput = '';
+    state.forceManualPassphrase = false;
+    if (payload?.status) {
+      applyStatus(payload.status);
+    } else {
+      await refreshStatus(state.selectedDestDir);
+    }
+    showToast('U 盘加密备份已同步完成');
+  } catch (err) {
+    showToast(err?.message || '更新 U 盘失败');
+  } finally {
+    state.syncing = false;
+    render();
+  }
+}
+
+async function runVerify() {
+  if (!state.selectedDestDir) {
+    showToast('请先选中一个随身包目录');
+    return;
+  }
+  state.verifying = true;
+  state.verifyResult = null;
+  render();
+  try {
+    const res = await callAppTool('pocket_ui_verify', {
+      destDir: state.selectedDestDir,
+      ...(state.verifyPassphraseInput ? { passphrase: state.verifyPassphraseInput } : {}),
+    });
+    state.verifyResult = res;
+    showToast('验包通过，全部文件校验正常');
+  } catch (err) {
+    state.verifyResult = { ok: false, error: err?.message || '验包失败' };
+    showToast(err?.message || '验包失败');
+  } finally {
+    state.verifying = false;
+    render();
+  }
+}
+
+async function forgetSavedPassphrase() {
+  try {
+    const res = await callAppTool('pocket_ui_forget_passphrase', {});
+    state.forceManualPassphrase = true;
+    state.passphraseInput = '';
+    if (res?.status) applyStatus(res.status);
+    showToast('已清除本机记住的主口令');
+    render();
+  } catch (err) {
+    showToast(err?.message || '清除失败');
+  }
+}
+
+async function saveManifestToggles() {
+  const form = document.getElementById('manifest-form');
+  if (!form) return;
+  state.savingManifest = true;
+  render();
+  try {
+    const getChecked = (name) => Boolean(form.querySelector(`[name="${name}"]`)?.checked);
+    const res = await callAppTool('pocket_ui_save_manifest', {
+      configJson: getChecked('configJson'),
+      mcpConfig: getChecked('mcpConfig'),
+      plugins: getChecked('plugins'),
+      memoryData: getChecked('memoryData'),
+      rcloneEnabled: getChecked('rcloneEnabled'),
+      localizationEnabled: getChecked('localizationEnabled'),
+      scheduledTaskEnabled: getChecked('scheduledTaskEnabled'),
+    });
+    if (res?.status) applyStatus(res.status);
+    showToast('资产清单已保存');
+  } catch (err) {
+    showToast(err?.message || '保存清单失败');
+  } finally {
+    state.savingManifest = false;
+    render();
+  }
+}
+
+async function openPocketFolder() {
+  if (!state.selectedDestDir) return;
+  try {
+    await callAppTool('pocket_ui_open_dir', { dirPath: state.selectedDestDir });
+    showToast('已打开 U 盘目录');
+  } catch (err) {
+    showToast(err?.message || '打开目录失败');
+  }
+}
+
+async function ejectCurrentDrive() {
+  const drive = state.status?.selectedPocket?.drive;
+  if (!drive?.isRemovable) return;
+  state.ejecting = true;
+  render();
+  try {
+    const res = await callAppTool('pocket_ui_eject_drive', { deviceId: drive.deviceId });
+    if (res?.status) {
+      applyStatus(res.status);
+      if (res.ejected) {
+        state.selectedDestDir = res.status.selectedDestDir || '';
+        state.syncResult = null;
+        state.verifyResult = null;
+      }
+    }
+    showToast(res?.message || `已尝试弹出 ${drive.deviceId}`);
+  } catch (err) {
+    showToast(err?.message || '弹出失败');
+  } finally {
+    state.ejecting = false;
+    render();
+  }
+}
+
+async function copyTextSafe(text) {
+  const str = String(text || '');
+  if (!str) return;
+  try {
+    if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(str);
+      showToast('已复制管理员修复命令');
+      return;
+    }
+  } catch {
+    // 降级使用 textarea 复制
+  }
+  const ta = document.createElement('textarea');
+  ta.value = str;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand('copy');
+    showToast('已复制管理员修复命令');
+  } catch {
+    showToast('自动复制失败，请手动选中命令复制');
+  } finally {
+    document.body.removeChild(ta);
+  }
+}
+
+function renderBanners(st) {
+  const banners = [];
+  if (st.guestLock?.locked) {
+    banners.push(`
+      <div class="banner banner-danger">
+        <div><strong>⚠️ 借机保护锁定中</strong>：当前电脑处于临时借机态，已拦截向 U 盘写入，避免把借机环境覆盖主包。</div>
+      </div>
+    `);
+  }
+  const fixCmd = state.permissionError?.fixCommand || st.selectedPocket?.permissionFixCommand;
+  if (fixCmd) {
+    const blockedPath = st.selectedPocket?.writeCheck?.blockedPath;
+    banners.push(`
+      <div class="banner banner-danger" style="flex-direction:column;align-items:stretch;">
+        <div><strong>🔒 检测到 U 盘目录普通权限只读（NTFS ACL 限制）</strong>：该目录先前由管理员权限创建，导致当前客户端普通权限无法覆盖更新${blockedPath ? `（受阻路径：<span class="mono">${escapeHtml(blockedPath)}</span>）` : ''}。在「管理员 PowerShell / CMD」执行一次下方命令即可永久放开读写（到他人电脑借机也会更顺畅）：</div>
+        <div class="input-row" style="margin-top:4px;">
+          <input class="input mono" readonly value="${escapeHtml(fixCmd)}" />
+          <button class="btn btn-sm" data-action="copy-fix-cmd" data-cmd="${escapeHtml(fixCmd)}">复制修复命令</button>
+        </div>
+      </div>
+    `);
+  }
+  const deltas = st.selectedPocket?.guestDeltas || [];
+  if (deltas.length > 0) {
+    banners.push(`
+      <div class="banner banner-info">
+        <div><strong>📦 发现 ${deltas.length} 份借机带回增量包</strong>（最新：${escapeHtml(deltas[0].fileName)}，${formatBytes(deltas[0].bytes)}）</div>
+        <button class="btn btn-sm" data-action="goto-verify">查看增量清单</button>
+      </div>
+    `);
+  }
+  return banners.join('');
+}
+
+function renderSyncTab(st) {
+  const drives = st.drives || [];
+  const pocket = st.selectedPocket;
+  const hasDrives = drives.length > 0;
+  const canUseSavedPass =
+    !state.forceManualPassphrase && (st.hasSavedPassphrase || st.hasSessionPassphrase);
+
+  const customDirBlock = `
+    <div style="margin-top:8px;">
+      <button class="btn btn-sm" data-action="toggle-custom">${state.showCustomDest ? '收起自定义路径' : '手动指定目录（兼容移动固态盘）'}</button>
+      ${
+        state.showCustomDest
+          ? `<div class="input-row" style="margin-top:8px;">
+              <input id="custom-dest-input" class="input mono" placeholder="例如 E:\\AGY-Pocket" value="${escapeHtml(state.customDestInput || state.selectedDestDir)}" />
+              <button class="btn btn-sm" data-action="apply-custom-dest">切换目录</button>
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+
+  if (!hasDrives && !state.selectedDestDir) {
+    return `
+      <div class="empty-box">
+        <div style="font-size:24px;margin-bottom:6px;">🔌</div>
+        <div style="font-size:14px;font-weight:600;color:var(--fg-1);margin-bottom:4px;">还没有检测到插入 U 盘</div>
+        <div class="muted-text" style="margin-bottom:12px;">请将随身哈基米 U 盘插到电脑上，然后点击下方按钮重新扫描。</div>
+        <button class="btn btn-primary" data-action="refresh">重新扫描 U 盘</button>
+        ${customDirBlock}
+      </div>
+    `;
+  }
+
+  const driveCardsHtml = hasDrives
+    ? `<div class="drive-grid">
+        ${drives
+          .map((d) => {
+            const active =
+              state.selectedDestDir &&
+              d.pocketDir.toLowerCase() === state.selectedDestDir.toLowerCase();
+            const usedPct =
+              d.sizeBytes > 0
+                ? Math.min(100, Math.round(((d.sizeBytes - d.freeBytes) / d.sizeBytes) * 100))
+                : 0;
+            return `
+              <button class="drive-card ${active ? 'active' : ''}" data-action="select-drive" data-dir="${escapeHtml(d.pocketDir)}">
+                <div class="card-head" style="margin-bottom:4px;">
+                  <strong>${escapeHtml(d.deviceId)} ${escapeHtml(d.volumeName)}</strong>
+                  <span class="badge ${d.hasPocket ? 'badge-ok' : 'badge-accent'}">${d.hasPocket ? '已有随身包' : d.isRemovable ? '可移动 U 盘' : '移动/本地盘'}</span>
+                </div>
+                <div class="muted-text">可用 ${formatBytes(d.freeBytes)} / 共 ${formatBytes(d.sizeBytes)}</div>
+                <div class="progress-track"><div class="progress-fill" style="width:${usedPct}%"></div></div>
+                <div class="mono muted-text">${escapeHtml(d.pocketDir)}</div>
+              </button>
+            `;
+          })
+          .join('')}
+      </div>`
+    : `<div class="banner banner-warn"><div>未检测到可移动 U 盘，当前正在使用手动目录：<span class="mono">${escapeHtml(state.selectedDestDir)}</span></div></div>`;
+
+  const changedList = pocket?.localChanges?.changedCategories || [];
+  const healthCard = pocket
+    ? `<div class="card">
+        <div class="card-head">
+          <h3 class="card-title">U 盘体检与差异对比</h3>
+          <span class="badge ${(STATUS_BADGE[st.statusLevel] || STATUS_BADGE.fresh).cls}">${escapeHtml((STATUS_BADGE[st.statusLevel] || STATUS_BADGE.fresh).text)}</span>
+        </div>
+        <div class="muted-text">${escapeHtml(st.statusMessage)}</div>
+        <div class="kv-grid">
+          <div class="kv-box">
+            <div class="kv-label">上次同步</div>
+            <div class="kv-val">${pocket.lastPackedAt ? escapeHtml(formatTimeAgo(pocket.lastPackedAt)) : '尚未打包'}</div>
+          </div>
+          <div class="kv-box">
+            <div class="kv-label">加密快照体积</div>
+            <div class="kv-val">${pocket.hasSnapshot ? formatBytes(pocket.snapshotBytes) : '—'}</div>
+          </div>
+          <div class="kv-box">
+            <div class="kv-label">打包条目数</div>
+            <div class="kv-val">${pocket.meta?.entryCount ? `${pocket.meta.entryCount} 项` : pocket.hasSnapshot ? '已有旧包' : '—'}</div>
+          </div>
+          <div class="kv-box">
+            <div class="kv-label">便携运行时</div>
+            <div class="kv-val">${pocket.hasRuntimeNode ? 'node ✓' : 'node ✗'} · ${pocket.hasRuntimeRclone ? 'rclone ✓' : 'rclone ✗'}</div>
+          </div>
+        </div>
+        ${
+          changedList.length > 0
+            ? `<div style="margin-top:9px;">
+                <div class="muted-text" style="margin-bottom:4px;">上次打包后本机有变动的资产：</div>
+                <div class="pill-list">${changedList.map((c) => `<span class="badge badge-warn">${escapeHtml(c.label)}</span>`).join('')}</div>
+              </div>`
+            : ''
+        }
+      </div>`
+    : '';
+
+  const passphraseSection = canUseSavedPass
+    ? `<div class="banner banner-ok" style="margin-bottom:8px;">
+        <div>🔒 ${st.hasSavedPassphrase ? '已使用本机 Windows DPAPI 安全记住主口令' : '当前会话已记住主口令'}，可直接点击一键更新</div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-sm" data-action="manual-pass">临时重输</button>
+          ${st.hasSavedPassphrase ? '<button class="btn btn-sm btn-danger" data-action="forget-pass">清除记住</button>' : ''}
+        </div>
+      </div>`
+    : `<div style="margin-bottom:8px;">
+        <div class="input-row">
+          <input id="passphrase-input" class="input" type="${state.showPassphraseText ? 'text' : 'password'}" placeholder="输入用于加密 U 盘保险箱的主口令" value="${escapeHtml(state.passphraseInput)}" />
+          <button class="btn btn-sm" data-action="toggle-pass-vis">${state.showPassphraseText ? '隐藏' : '显示'}</button>
+        </div>
+        ${
+          st.dpapiSupported
+            ? `<label class="check-row"><input id="chk-remember-pass" type="checkbox" ${state.rememberPassphrase ? 'checked' : ''} /><span>本机 Windows DPAPI 安全记住主口令（仅当前电脑本账户可解，绝不存明文）</span></label>`
+            : ''
+        }
+      </div>`;
+
+  const mismatchAlert = state.passphraseMismatch
+    ? `<div class="banner banner-warn" style="margin-top:8px;">
+        <div><strong>⚠️ 主口令与 U 盘旧保险箱不匹配</strong>：请先核对是否输错；如果确定要换新口令，可点右侧强制重加密覆盖。</div>
+        <button class="btn btn-sm btn-danger" data-action="force-sync-new-pass">确认使用新口令覆盖</button>
+      </div>`
+    : '';
+
+  const syncSuccessCard = state.syncResult?.ok
+    ? `<div class="banner banner-ok" style="margin-top:10px;">
+        <div>
+          <strong>✅ 已成功更新 U 盘</strong>：共打包 ${state.syncResult.entryCount} 个条目（${formatBytes(state.syncResult.snapshotBytes)}）
+          ${(state.syncResult.warnings || []).length > 0 ? `<div style="margin-top:3px;">提示：${escapeHtml(state.syncResult.warnings.join('；'))}</div>` : ''}
+        </div>
+      </div>`
+    : '';
+
+  const isFirstPack = !pocket?.hasVault || !pocket?.hasSnapshot;
+  const canEject = Boolean(pocket?.drive?.isRemovable);
+
+  return `
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">目标 U 盘 / 随身目录</h3>
+        <span class="muted-text">共 ${drives.length} 个可用盘</span>
+      </div>
+      ${driveCardsHtml}
+      ${customDirBlock}
+    </div>
+    ${healthCard}
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">${isFirstPack ? '首次打包到 U 盘' : '一键同步更新 U 盘'}</h3>
+        <span class="mono muted-text">${escapeHtml(state.selectedDestDir)}</span>
+      </div>
+      ${passphraseSection}
+      <label class="check-row"><input id="chk-with-runtime" type="checkbox" ${state.withRuntime ? 'checked' : ''} /><span>携带便携运行时（node.exe${st.rcloneExeFound ? ' + rclone.exe' : ''}，已存在同版本自动跳过）</span></label>
+      <label class="check-row"><input id="chk-use-gh" type="checkbox" ${state.useGhToken ? 'checked' : ''} /><span>从本机 gh CLI 加密刷新 GitHub 令牌（${st.ghReady ? 'gh 已就绪 ✓' : '当前未检测到 gh 令牌，将保留旧包或仅离线包'}）</span></label>
+      <div style="margin-top:10px;">
+        <button class="btn btn-primary btn-lg" data-action="sync" ${state.syncing || st.guestLock?.locked ? 'disabled' : ''}>
+          ${state.syncing ? '正在加密打包同步到 U 盘...' : isFirstPack ? '一键初始化并备份到 U 盘' : '一键更新 U 盘'}
+        </button>
+      </div>
+      ${mismatchAlert}
+      ${syncSuccessCard}
+      <div class="action-bar">
+        <button class="btn btn-sm" data-action="open-dir" ${!pocket?.exists ? 'disabled' : ''}>打开 U 盘目录</button>
+        <button class="btn btn-sm" data-action="eject-drive" ${!canEject || state.ejecting ? 'disabled' : ''}>${state.ejecting ? '弹出中...' : '安全弹出 U 盘'}</button>
+        <button class="btn btn-sm" data-action="goto-verify" ${!pocket?.hasVault ? 'disabled' : ''}>出门前验包</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderManifestTab(st) {
+  const m = st.manifest;
+  const assets = st.localAssets || {};
+  const plugins = assets.plugins || [];
+  const extraDirs = m.capture?.extraDataDirs || [];
+
+  return `
+    <form id="manifest-form" class="card">
+      <div class="card-head">
+        <h3 class="card-title">个人资产打包清单</h3>
+        <span class="badge ${st.manifestExists ? 'badge-ok' : 'badge-warn'}">${st.manifestExists ? '已初始化' : '未落盘（首次保存或打包将自动生成）'}</span>
+      </div>
+      <label class="check-row">
+        <input type="checkbox" name="configJson" ${m.capture?.configJson ? 'checked' : ''} />
+        <div><strong>客户端设置 (config.json)</strong><div class="muted-text">${assets.configJson ? '本机已检测到' : '本机暂无'}</div></div>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" name="mcpConfig" ${m.capture?.mcpConfig ? 'checked' : ''} />
+        <div><strong>全局 MCP 配置 (mcp_config.json)</strong><div class="muted-text">打包时自动抽离本机绝对路径占位符</div></div>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" name="plugins" ${m.capture?.plugins ? 'checked' : ''} />
+        <div>
+          <strong>已安装插件目录（共 ${plugins.length} 个）</strong>
+          <div class="pill-list">${plugins.map((p) => `<span class="badge">${escapeHtml(p)}</span>`).join('') || '<span class="muted-text">无</span>'}</div>
+        </div>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" name="memoryData" ${m.capture?.memoryData ? 'checked' : ''} />
+        <div><strong>哈基秘书记忆账本 (~/.agy-memory)</strong><div class="muted-text">远程仓库：${escapeHtml(assets.memoryRepo || m.repos?.memoryData?.repo || '未配置（仅离线快照）')}</div></div>
+      </label>
+      <div class="kv-box" style="margin:6px 0;">
+        <div class="kv-label">额外插件数据目录（自动纳管增删与借机清痕）</div>
+        <div class="pill-list">${extraDirs.map((x) => `<span class="badge badge-accent">${escapeHtml(x.dirName)}</span>`).join('') || '<span class="muted-text">无</span>'}</div>
+      </div>
+      <label class="check-row">
+        <input type="checkbox" name="rcloneEnabled" ${m.capture?.rclone?.enabled ? 'checked' : ''} />
+        <div><strong>rclone 云备配置</strong><div class="muted-text">${assets.rcloneConf ? '本机已检测到 rclone.conf（仅永久换机模式写入）' : '本机未检测到 rclone.conf'}</div></div>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" name="localizationEnabled" ${m.capture?.localization?.enabled ? 'checked' : ''} />
+        <div><strong>Antigravity 汉化融合套件</strong><div class="muted-text">${assets.localization ? '本机已检测到汉化目录（借机模式默认跳过）' : '本机未检测到'}</div></div>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" name="scheduledTaskEnabled" ${m.capture?.scheduledTask?.enabled ? 'checked' : ''} />
+        <div><strong>永久换机后自动注册每日冷备计划任务</strong><div class="muted-text">每日 ${escapeHtml(m.capture?.scheduledTask?.time || '22:00')} 备份</div></div>
+      </label>
+      <div class="action-bar">
+        <button type="button" class="btn btn-primary" data-action="save-manifest" ${state.savingManifest ? 'disabled' : ''}>${state.savingManifest ? '保存中...' : '保存资产清单'}</button>
+      </div>
+    </form>
+  `;
+}
+
+function renderVerifyTab(st) {
+  const pocket = st.selectedPocket;
+  const v = state.verifyResult;
+  const deltas = pocket?.guestDeltas || [];
+
+  return `
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">出门前只读验包</h3>
+        <span class="mono muted-text">${escapeHtml(state.selectedDestDir || '未选中目录')}</span>
+      </div>
+      <div class="muted-text" style="margin-bottom:8px;">解密验证主口令与所有快照文件的 SHA-256 完整性，只读检查、不修改任何文件。</div>
+      <div class="input-row" style="margin-bottom:8px;">
+        <input id="verify-pass-input" class="input" type="password" placeholder="${st.hasSavedPassphrase || st.hasSessionPassphrase ? '留空将直接复用已记住的主口令，或在此输入新口令测试' : '输入主口令进行只读验包'}" value="${escapeHtml(state.verifyPassphraseInput)}" />
+        <button class="btn btn-primary" data-action="verify" ${state.verifying || !pocket?.hasVault ? 'disabled' : ''}>${state.verifying ? '校验中...' : '开始验包'}</button>
+      </div>
+      ${
+        v && v.ok === false
+          ? `<div class="banner banner-danger"><div>❌ 验包失败：${escapeHtml(v.error)}</div></div>`
+          : ''
+      }
+      ${
+        v && v.ok
+          ? `<div class="banner banner-ok"><div>✅ 验包通过：全部 ${v.entryCount} 个文件 SHA-256 完整，口令正确！</div></div>
+             <div class="kv-grid">
+               <div class="kv-box"><div class="kv-label">打包时间</div><div class="kv-val">${escapeHtml(formatTimeAgo(v.packedAt))}</div></div>
+               <div class="kv-box"><div class="kv-label">来源主机</div><div class="kv-val">${escapeHtml(v.sourceHost || '—')}</div></div>
+               <div class="kv-box"><div class="kv-label">记忆文件数</div><div class="kv-val">${v.memoryFileCount} 个</div></div>
+               <div class="kv-box"><div class="kv-label">加密凭证状态</div><div class="kv-val">GH ${v.hasGithubToken ? '✓' : '✗'} · rclone ${v.hasRcloneConf ? '✓' : '✗'}</div></div>
+             </div>
+             <div style="margin-top:8px;">
+               <div class="muted-text">包内插件 (${(v.plugins || []).length} 个)：</div>
+               <div class="pill-list">${(v.plugins || []).map((p) => `<span class="badge">${escapeHtml(p)}</span>`).join('')}</div>
+             </div>`
+          : ''
+      }
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">借机带回增量包 (guest-delta)</h3>
+        <span class="badge ${deltas.length > 0 ? 'badge-accent' : ''}">${deltas.length} 份</span>
+      </div>
+      ${
+        deltas.length === 0
+          ? '<div class="muted-text">当前 U 盘中没有待处理的借机增量包。</div>'
+          : deltas
+              .map((d) => {
+                const rep = v?.deltaReports?.find((r) => r.fileName === d.fileName);
+                return `
+                  <div class="kv-box" style="margin-bottom:6px;">
+                    <div class="card-head" style="margin-bottom:2px;">
+                      <strong class="mono">${escapeHtml(d.fileName)}</strong>
+                      <span class="muted-text">${formatBytes(d.bytes)}</span>
+                    </div>
+                    ${
+                      rep
+                        ? rep.ok
+                          ? `<div class="muted-text">来自主机：${escapeHtml(rep.fromGuestHost || '未知')} · 共 ${rep.entryCount} 个文件（V2 将支持一键合并）</div>
+                             <div class="mono muted-text" style="margin-top:4px;">${rep.previewPaths.slice(0, 8).map(escapeHtml).join('<br/>')}${rep.entryCount > 8 ? '<br/>...' : ''}</div>`
+                          : `<div style="color:var(--danger);font-size:12px;">解密失败：${escapeHtml(rep.error)}</div>`
+                        : '<div class="muted-text">点击上方「开始验包」后即可解密预览包内新增的记忆与随笔文件。</div>'
+                    }
+                  </div>
+                `;
+              })
+              .join('')
+      }
+    </div>
+  `;
+}
+
+function render() {
+  const root = document.getElementById('root');
+  if (!root) return;
+  const st = state.status;
+  const badge = st ? STATUS_BADGE[st.statusLevel] || STATUS_BADGE.fresh : null;
+
+  const headerHtml = `
+    <header class="header">
+      <div>
+        <h1 class="brand-title">随身哈基米 · AGY Pocket</h1>
+        <div class="brand-sub">U 盘加密随身同步与出门体检中心</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        ${badge ? `<span class="badge ${badge.cls}">${escapeHtml(badge.text)}</span>` : ''}
+        <button class="btn btn-sm" data-action="refresh" ${state.loading ? 'disabled' : ''}>${state.loading ? '扫描中...' : '刷新扫描'}</button>
+      </div>
+    </header>
+    <nav class="tabs">
+      ${TABS.map((t) => `<button class="tab-btn ${state.activeTab === t.id ? 'active' : ''}" data-action="tab" data-tab="${t.id}">${escapeHtml(t.label)}</button>`).join('')}
+    </nav>
+  `;
+
+  let bodyHtml = '';
+  if (state.error) {
+    bodyHtml = `<div class="empty-box">${escapeHtml(state.error)}<div style="margin-top:10px;"><button class="btn btn-sm" data-action="refresh">重试</button></div></div>`;
+  } else if (!st) {
+    bodyHtml = '<div class="empty-box">正在探测本机 U 盘与随身配置...</div>';
+  } else {
+    bodyHtml =
+      renderBanners(st) +
+      (state.activeTab === 'sync'
+        ? renderSyncTab(st)
+        : state.activeTab === 'manifest'
+          ? renderManifestTab(st)
+          : renderVerifyTab(st));
+  }
+
+  root.innerHTML = `${headerHtml}${bodyHtml}<div id="toast-box" class="toast hidden"></div>`;
+  renderToast();
+}
+
+function bindEvents() {
+  const root = document.getElementById('root');
+  if (!root) return;
+
+  root.addEventListener('input', (ev) => {
+    const t = ev.target;
+    if (t.id === 'passphrase-input') state.passphraseInput = t.value;
+    if (t.id === 'verify-pass-input') state.verifyPassphraseInput = t.value;
+    if (t.id === 'custom-dest-input') state.customDestInput = t.value;
+  });
+
+  root.addEventListener('change', (ev) => {
+    const t = ev.target;
+    if (t.id === 'chk-remember-pass') state.rememberPassphrase = t.checked;
+    if (t.id === 'chk-with-runtime') state.withRuntime = t.checked;
+    if (t.id === 'chk-use-gh') state.useGhToken = t.checked;
+  });
+
+  root.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-action]');
+    if (!btn) return;
+    const action = btn.dataset.action;
+
+    if (action === 'tab') {
+      state.activeTab = btn.dataset.tab;
+      render();
+    } else if (action === 'refresh') {
+      refreshStatus();
+    } else if (action === 'select-drive') {
+      state.selectedDestDir = btn.dataset.dir || '';
+      state.syncResult = null;
+      state.verifyResult = null;
+      state.passphraseMismatch = false;
+      state.permissionError = null;
+      refreshStatus(state.selectedDestDir);
+    } else if (action === 'copy-fix-cmd') {
+      copyTextSafe(btn.dataset.cmd || '');
+    } else if (action === 'toggle-custom') {
+      state.showCustomDest = !state.showCustomDest;
+      render();
+    } else if (action === 'apply-custom-dest') {
+      const val = (state.customDestInput || '').trim();
+      if (!val) {
+        showToast('请输入有效目录路径');
+        return;
+      }
+      state.selectedDestDir = val;
+      refreshStatus(val);
+    } else if (action === 'toggle-pass-vis') {
+      state.showPassphraseText = !state.showPassphraseText;
+      render();
+    } else if (action === 'manual-pass') {
+      state.forceManualPassphrase = true;
+      render();
+    } else if (action === 'forget-pass') {
+      forgetSavedPassphrase();
+    } else if (action === 'sync') {
+      runSync(false);
+    } else if (action === 'force-sync-new-pass') {
+      runSync(true);
+    } else if (action === 'open-dir') {
+      openPocketFolder();
+    } else if (action === 'eject-drive') {
+      ejectCurrentDrive();
+    } else if (action === 'goto-verify') {
+      state.activeTab = 'verify';
+      render();
+    } else if (action === 'verify') {
+      runVerify();
+    } else if (action === 'save-manifest') {
+      saveManifestToggles();
+    }
+  });
+}
+
+async function bootstrap() {
+  bindEvents();
+  render();
+
+  app.ontoolinput = ({ arguments: args }) => {
+    if (!args || typeof args !== 'object') return;
+    if (args.tab && TABS.some((t) => t.id === args.tab)) {
+      state.activeTab = args.tab;
+    }
+    if (typeof args.destDir === 'string' && args.destDir.trim()) {
+      state.selectedDestDir = args.destDir.trim();
+    }
+    render();
+  };
+
+  app.ontoolresult = (result) => {
+    const payload = extractPayload(result);
+    if (!payload) return;
+    if (state.fallbackTimer) {
+      clearTimeout(state.fallbackTimer);
+      state.fallbackTimer = null;
+    }
+    if (payload.initialTab && TABS.some((t) => t.id === payload.initialTab)) {
+      state.activeTab = payload.initialTab;
+    }
+    if (payload.initialStatus) {
+      state.hydrated = true;
+      applyStatus(payload.initialStatus);
+      render();
+    }
+  };
+
+  app.ontoolcancelled = ({ reason }) => {
+    state.loading = false;
+    state.syncing = false;
+    state.verifying = false;
+    showToast(reason ? `已取消：${reason}` : '操作已取消');
+    render();
+  };
+
+  app.onhostcontextchanged = (ctx) => {
+    applyHostCtx(ctx);
+  };
+
+  try {
+    await app.connect();
+    applyHostCtx(app.getHostContext());
+    if (!state.hydrated && !state.status) {
+      state.fallbackTimer = setTimeout(() => {
+        state.fallbackTimer = null;
+        if (!state.hydrated && !state.status) {
+          refreshStatus();
+        }
+      }, 40);
+    }
+  } catch (err) {
+    state.loading = false;
+    state.error = err?.message || '连接 Antigravity 宿主失败，请刷新重试';
+    render();
+  }
+}
+
+bootstrap();

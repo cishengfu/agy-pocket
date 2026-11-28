@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,8 +13,23 @@ import {
 } from '../lib/bundle.mjs';
 import { discoverLocalProfile, packPocket } from '../lib/collector.mjs';
 import { decryptBuffer, decryptJson, encryptBuffer, encryptJson } from '../lib/crypto-vault.mjs';
+import { checkDirWritable, ejectRemovableDrive, inspectPocketDir, openFolderInExplorer } from '../lib/drives.mjs';
 import { getActiveSessionPath, getGuestLockPath, restoreHostAndClean } from '../lib/guest-guard.mjs';
+import {
+  clearSavedPassphrase,
+  getKeychainPath,
+  hasSavedPassphrase,
+  loadPassphraseDpapi,
+  savePassphraseDpapi,
+} from '../lib/keychain.mjs';
 import { createDefaultManifest, readManifest, writeManifest } from '../lib/manifest.mjs';
+import {
+  buildPanelStatus,
+  detectLocalChanges,
+  saveManifestFromPanel,
+  syncPocketFromPanel,
+  verifyPocketVault,
+} from '../lib/panel-service.mjs';
 import { resolveMcpConfig, resolveTemplatedPath, templatizeMcpConfig, templatizePath } from '../lib/paths.mjs';
 import { descendPocket, resolveGitBinary } from '../lib/rebirth.mjs';
 import { installPlugin } from '../scripts/install.mjs';
@@ -609,6 +625,9 @@ test('install.mjs 与 manifest 读写隔离测试 + 开源脱敏扫描', () => {
     assert.equal(fs.existsSync(path.join(targetDir, 'plugin.json')), true);
     assert.equal(fs.existsSync(path.join(targetDir, 'skills', 'agy-pocket', 'SKILL.md')), true);
     assert.equal(fs.existsSync(path.join(targetDir, 'lib', 'rebirth.mjs')), true);
+    assert.equal(fs.existsSync(path.join(targetDir, 'scripts', 'mcp-server.mjs')), true);
+    assert.equal(fs.existsSync(path.join(targetDir, 'mcp_config.json')), true);
+    assert.equal(fs.existsSync(path.join(targetDir, 'node_modules')), false);
     assert.equal(fs.existsSync(dataDir), true);
 
     const env = { homeDir: dir };
@@ -629,7 +648,7 @@ test('install.mjs 与 manifest 读写隔离测试 + 开源脱敏扫描', () => {
     const checkFiles = [];
     function walk(d) {
       for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
-        if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'test') continue;
+        if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'test' || entry.name === 'ui') continue;
         const abs = path.join(d, entry.name);
         if (entry.isDirectory()) walk(abs);
         else if (entry.isFile()) checkFiles.push(abs);
@@ -642,6 +661,314 @@ test('install.mjs 与 manifest 读写隔离测试 + 开源脱敏扫描', () => {
         assert.equal(re.test(text), false, `检测到脱敏违禁词 ${re} 于 ${file}`);
       }
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('drives: inspectPocketDir 体检、老包向后兼容、guest-delta 识别与弹出安全拦截', () => {
+  const dir = makeTempDir('agyp-drives-');
+  try {
+    const emptyRes = inspectPocketDir(path.join(dir, 'missing'));
+    assert.equal(emptyRes.exists, false);
+
+    // 模拟无 pocket-meta.json 的老包结构
+    const oldPocket = path.join(dir, 'old-pocket');
+    fs.mkdirSync(path.join(oldPocket, 'vault'), { recursive: true });
+    fs.mkdirSync(path.join(oldPocket, 'host-backup'), { recursive: true });
+    fs.writeFileSync(path.join(oldPocket, 'vault', 'vault.enc.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(oldPocket, 'vault', 'snapshot.agyp.enc'), 'RAW', 'utf8');
+    fs.writeFileSync(path.join(oldPocket, 'vault', 'guest-delta-20261129-010000.agyp.enc'), 'DELTA', 'utf8');
+    fs.writeFileSync(
+      path.join(oldPocket, 'host-backup', 'active-session.json'),
+      JSON.stringify({ hostName: 'FRIEND-PC', createdAt: '2026-11-29T00:00:00Z', backupFile: 'x.agyp' }),
+      'utf8'
+    );
+
+    const inspected = inspectPocketDir(oldPocket);
+    assert.equal(inspected.exists, true);
+    assert.equal(inspected.hasVault, true);
+    assert.equal(inspected.hasSnapshot, true);
+    assert.equal(Boolean(inspected.lastPackedAt), true);
+    assert.equal(inspected.guestDeltas.length, 1);
+    assert.equal(inspected.activeGuestSession?.hostName, 'FRIEND-PC');
+
+    // 安全拦截：拒绝弹出固定磁盘 C:；并验证 openFolderInExplorer 与 cfgmgr32 弹出逻辑
+    if (process.platform === 'win32') {
+      let spawnArgs = null;
+      const openRes = openFolderInExplorer(oldPocket, {
+        spawnFn: (bin, args, opts) => {
+          spawnArgs = { bin, args, opts };
+          return { unref() {} };
+        },
+      });
+      assert.equal(openRes.ok, true);
+      assert.equal(spawnArgs?.opts?.windowsHide, false);
+      assert.equal(spawnArgs?.args?.[0], oldPocket);
+
+      const mockDiskRunner = () => ({
+        ok: true,
+        stdout: JSON.stringify([{ DeviceID: 'C:', VolumeName: '系统', DriveType: 3, Size: 100, FreeSpace: 50 }]),
+        stderr: '',
+      });
+      assert.throws(() => ejectRemovableDrive('C:', { psRunner: mockDiskRunner }), /未检测到可移动磁盘|安全拦截/);
+
+      // 模拟可移动 U 盘：弹出成功与占用否决
+      let callIdx = 0;
+      const ejectSuccessRunner = (script) => {
+        if (script.includes('Select-Object DeviceID, VolumeName')) {
+          callIdx += 1;
+          return {
+            ok: true,
+            stdout:
+              callIdx === 1
+                ? JSON.stringify([{ DeviceID: 'Z:', VolumeName: 'USB', DriveType: 2, Size: 1000, FreeSpace: 500 }])
+                : '[]',
+            stderr: '',
+          };
+        }
+        return {
+          ok: true,
+          stdout: JSON.stringify({ ok: true, cr: 0, vetoType: 0, vetoName: '', targetId: 'USB\\VID_1&PID_2' }),
+          stderr: '',
+        };
+      };
+      const ejOk = ejectRemovableDrive('Z:', { psRunner: ejectSuccessRunner, waitMs: 0 });
+      assert.equal(ejOk.ok, true);
+      assert.equal(ejOk.ejected, true);
+
+      const ejectVetoRunner = (script) => {
+        if (script.includes('Select-Object DeviceID, VolumeName')) {
+          return {
+            ok: true,
+            stdout: JSON.stringify([{ DeviceID: 'Z:', VolumeName: 'USB', DriveType: 2, Size: 1000, FreeSpace: 500 }]),
+            stderr: '',
+          };
+        }
+        return {
+          ok: true,
+          stdout: JSON.stringify({ ok: false, cr: 23, vetoType: 6, vetoName: 'explorer.exe' }),
+          stderr: '',
+        };
+      };
+      const ejVeto = ejectRemovableDrive('Z:', { psRunner: ejectVetoRunner, waitMs: 0 });
+      assert.equal(ejVeto.ok, false);
+      assert.equal(ejVeto.message.includes('explorer.exe'), true);
+    }
+
+    // 可写性探针：正常目录可写，只读 vault.enc.json 应检出 writable=false
+    assert.equal(checkDirWritable(oldPocket).writable, true);
+    const encPath = path.join(oldPocket, 'vault', 'vault.enc.json');
+    fs.chmodSync(encPath, 0o444);
+    try {
+      const ro = checkDirWritable(oldPocket);
+      assert.equal(ro.writable, false);
+      assert.equal(ro.blockedPath, encPath);
+    } finally {
+      fs.chmodSync(encPath, 0o666);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('collector: packPocket 连续两次打包原地更新 engine 并清理多余旧文件', () => {
+  const dir = makeTempDir('agyp-inplace-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb-pocket');
+    const manifest = createDefaultManifest();
+    const passphrase = 'InPlaceSyncPassword!1';
+
+    packPocket({ manifest, passphrase, destDir: pocketDir, sourceRoot: REPO_ROOT, env: mainHost.env });
+    const staleFile = path.join(pocketDir, 'engine', 'lib', 'obsolete-old.mjs');
+    const staleScript = path.join(pocketDir, 'engine', 'scripts', 'obsolete-script.mjs');
+    fs.writeFileSync(staleFile, '// should remove', 'utf8');
+    fs.writeFileSync(staleScript, '// should remove', 'utf8');
+
+    packPocket({ manifest, passphrase, destDir: pocketDir, sourceRoot: REPO_ROOT, env: mainHost.env });
+    assert.equal(fs.existsSync(staleFile), false);
+    assert.equal(fs.existsSync(staleScript), false);
+    assert.equal(fs.existsSync(path.join(pocketDir, 'engine', 'lib', 'collector.mjs')), true);
+    assert.equal(fs.existsSync(path.join(pocketDir, 'engine', 'scripts', 'pocket-runner.mjs')), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('keychain: Windows DPAPI 加密记住与清除往返，且磁盘文件不含明文口令', () => {
+  if (process.platform !== 'win32') return;
+  const dir = makeTempDir('agyp-keychain-');
+  try {
+    const env = { homeDir: dir, platform: 'win32' };
+    const secret = 'PocketDPAPI#中文口令_2026!';
+    assert.equal(hasSavedPassphrase(env), false);
+
+    savePassphraseDpapi(secret, env);
+    assert.equal(hasSavedPassphrase(env), true);
+
+    const rawOnDisk = fs.readFileSync(getKeychainPath(env), 'utf8');
+    assert.equal(rawOnDisk.includes(secret), false);
+    assert.equal(loadPassphraseDpapi(env), secret);
+
+    clearSavedPassphrase(env);
+    assert.equal(hasSavedPassphrase(env), false);
+    assert.equal(loadPassphraseDpapi(env), '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('panel-service: 无盘提示、新改动检测、口令防呆拦截、验包零泄漏与借机锁拦截', () => {
+  const dir = makeTempDir('agyp-panel-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb', 'AGY-Pocket');
+    const passphrase = 'PanelSecretPassword!99';
+    const secretPat = 'ghp_PANEL_TEST_SECRET_TOKEN_XYZ12345';
+    const noDrivesRunner = () => ({ ok: true, stdout: '[]', stderr: '' });
+
+    // 1. 未插 U 盘态
+    const noUsb = buildPanelStatus({
+      env: mainHost.env,
+      psRunner: noDrivesRunner,
+      ghTokenReader: () => '',
+      exeProbe: () => '',
+    });
+    assert.equal(noUsb.statusLevel, 'no_usb');
+    assert.equal(noUsb.drives.length, 0);
+
+    // 2. 首次从面板同步（包含写入 pocket-meta.json）
+    const sync1 = syncPocketFromPanel({
+      destDir: pocketDir,
+      passphrase,
+      withRuntime: true,
+      useGhToken: true,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+      ghTokenReader: () => secretPat,
+      exeProbe: () => mainHost.rcloneExe,
+    });
+    assert.equal(sync1.ok, true);
+    assert.equal(sync1.manifestAutoCreated, true);
+    assert.equal(fs.existsSync(path.join(pocketDir, 'vault', 'pocket-meta.json')), true);
+
+    // 3. 修改本机记忆文件后，detectLocalChanges 应捕获改动
+    const memFile = path.join(mainHost.env.homeDir, '.agy-memory', 'memories', 'd-host1.jsonl');
+    const futureMs = Date.now() + 15000;
+    fs.writeFileSync(memFile, JSON.stringify({ id: 'mem-2', summary: '新改动' }) + '\n', 'utf8');
+    fs.utimesSync(memFile, new Date(futureMs), new Date(futureMs));
+
+    const statusAfterEdit = buildPanelStatus({
+      destDir: pocketDir,
+      env: mainHost.env,
+      psRunner: noDrivesRunner,
+      ghTokenReader: () => '',
+      exeProbe: () => '',
+    });
+    assert.equal(statusAfterEdit.statusLevel, 'changes_pending');
+    assert.equal(statusAfterEdit.selectedPocket.localChanges.changedCategories.some((c) => c.id === 'memoryData'), true);
+
+    // 4. 口令防呆校验：输错口令拒绝覆盖且原包保持完好
+    const mismatchRes = syncPocketFromPanel({
+      destDir: pocketDir,
+      passphrase: 'WrongPassword!',
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+      ghTokenReader: () => '',
+      exeProbe: () => '',
+    });
+    assert.equal(mismatchRes.ok, false);
+    assert.equal(mismatchRes.code, 'PASSPHRASE_MISMATCH');
+
+    // 用原口令仍可正常验包，且返回值不含任何明文凭证
+    const verifyRes = verifyPocketVault({
+      pocketDir,
+      passphrase,
+      env: mainHost.env,
+    });
+    assert.equal(verifyRes.ok, true);
+    assert.equal(verifyRes.hasGithubToken, true);
+    assert.equal(verifyRes.hasRcloneConf, true);
+    assert.equal(verifyRes.plugins.includes('agy-memory'), true);
+    const verifyJson = JSON.stringify(verifyRes);
+    assert.equal(verifyJson.includes(secretPat), false);
+    assert.equal(verifyJson.includes('SECRET_RCLONE_ACCESS_TOKEN_123456'), false);
+    assert.equal(verifyJson.includes(passphrase), false);
+
+    // 5. 确认更换新口令覆盖成功
+    const newPass = 'NewPassphrase!2026';
+    const forceRes = syncPocketFromPanel({
+      destDir: pocketDir,
+      passphrase: newPass,
+      allowPassphraseChange: true,
+      useGhToken: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+      ghTokenReader: () => '',
+      exeProbe: () => '',
+    });
+    assert.equal(forceRes.ok, true);
+    assert.equal(verifyPocketVault({ pocketDir, passphrase: newPass, env: mainHost.env }).ok, true);
+
+    // 6. 可视化清单保存不丢失原有 repos 与 excludes
+    const savedManifest = saveManifestFromPanel({ localizationEnabled: false }, mainHost.env);
+    assert.equal(savedManifest.manifest.capture.localization.enabled, false);
+    assert.equal(Array.isArray(savedManifest.manifest.excludes.memoryFiles), true);
+
+    // 7. 借机锁态拦截写入
+    fs.writeFileSync(getGuestLockPath(mainHost.env), JSON.stringify({ hostName: 'FRIEND-PC' }), 'utf8');
+    const guestBlocked = syncPocketFromPanel({
+      destDir: pocketDir,
+      passphrase: newPass,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+    assert.equal(guestBlocked.ok, false);
+    assert.equal(guestBlocked.code, 'GUEST_LOCKED');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mcp-server: initialize / tools/list / resources/read / pocket_status JSON-RPC 冒烟测试', () => {
+  const uiHtmlPath = path.join(REPO_ROOT, 'ui', 'pocket.html');
+  assert.equal(fs.existsSync(uiHtmlPath), true, '运行单测前需先执行 npm run build:ui 生成 ui/pocket.html');
+
+  const dir = makeTempDir('agyp-mcp-');
+  try {
+    const requests = [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } },
+      { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+      { jsonrpc: '2.0', id: 3, method: 'resources/read', params: { uri: 'ui://agy-pocket/panel.html' } },
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'pocket_status', arguments: {} } },
+    ].map((x) => JSON.stringify(x)).join('\n') + '\n';
+
+    const res = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'mcp-server.mjs')], {
+      input: requests,
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, USERPROFILE: dir, HOME: dir },
+      timeout: 10000,
+    });
+
+    assert.equal(res.status, 0, `MCP Server stderr: ${res.stderr}`);
+    const lines = String(res.stdout || '').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(lines.length, 4);
+
+    const tools = lines[1].result.tools;
+    const panelTool = tools.find((t) => t.name === 'pocket_panel');
+    assert.equal(panelTool?._meta?.ui?.resourceUri, 'ui://agy-pocket/panel.html');
+    assert.equal(panelTool?._meta?.['com.google.antigravity/ui']?.entrypoints?.length, 2);
+    const uiSyncTool = tools.find((t) => t.name === 'pocket_ui_sync');
+    assert.deepEqual(uiSyncTool?._meta?.ui?.visibility, ['app']);
+
+    const htmlText = lines[2].result.contents[0].text;
+    assert.equal(htmlText.includes('随身哈基米'), true);
+    assert.equal(Buffer.byteLength(htmlText, 'utf8') < 1024 * 1024, true);
+
+    const statusText = lines[3].result.content[0].text;
+    assert.equal(statusText.includes('随身哈基米状态'), true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

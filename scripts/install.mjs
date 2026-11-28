@@ -38,8 +38,16 @@ function copyDirRecursive(srcDir, dstDir) {
   }
 }
 
+function atomicWriteFile(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
 /**
- * 将 agy-pocket 插件壳安装到 ~/.gemini/config/plugins/agy-pocket 并幂等初始化 ~/.agy-pocket/。
+ * 将 agy-pocket 插件壳（含 MCP Server 与单文件侧边栏 UI）安装到 ~/.gemini/config/plugins/agy-pocket，
+ * 并幂等初始化 ~/.agy-pocket/。
  * @param {{ targetDir?: string, dataDir?: string }} [opts]
  */
 export function installPlugin(opts = {}) {
@@ -63,8 +71,33 @@ export function installPlugin(opts = {}) {
     }
   }
 
+  // 仅复制单文件自包含 MCP App HTML，不带入开发期 ui/src 或 node_modules
+  const panelHtmlSrc = path.join(REPO_ROOT, 'ui', 'pocket.html');
+  if (fs.existsSync(panelHtmlSrc)) {
+    copyFileEnsure(panelHtmlSrc, path.join(targetDir, 'ui', 'pocket.html'));
+  }
+
+  // 生成已解析本机绝对路径的 mcp_config.json（跨机时由 rebirth.mjs 自动重写）
+  const mcpServerPath = path.join(targetDir, 'scripts', 'mcp-server.mjs');
+  const mcpConfig = {
+    mcpServers: {
+      'agy-pocket': {
+        command: process.execPath,
+        args: [mcpServerPath],
+        env: {
+          AGY_POCKET_HOME: dataDir,
+        },
+        tools: {
+          pocket_panel: { eager: true },
+          pocket_status: { eager: true },
+        },
+      },
+    },
+  };
+  atomicWriteFile(path.join(targetDir, 'mcp_config.json'), JSON.stringify(mcpConfig, null, 2) + '\n');
+
   fs.mkdirSync(dataDir, { recursive: true });
-  return { targetDir, dataDir };
+  return { targetDir, dataDir, mcpServerPath };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -73,5 +106,5 @@ if (isMain) {
   const res = installPlugin({ targetDir, dataDir });
   console.log(`已安装 agy-pocket 插件到: ${res.targetDir}`);
   console.log(`个人随身清单目录已就绪（未覆盖已有清单）: ${res.dataDir}`);
-  console.log('可使用 node scripts/cli.mjs init 生成本机清单并盘点资产。');
+  console.log('已配置随身哈基米侧边栏控制中心（MCP App），新开会话或刷新 MCP 即可在左侧栏与 + 菜单打开。');
 }
