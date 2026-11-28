@@ -1,0 +1,7 @@
+node_modules/
+*.enc
+*.agyp
+.tmp/
+host-backup/
+dist/
+*.log

@@ -1,0 +1,39 @@
+---
+name: agy-pocket
+description: 使用随身哈基米（AGY Pocket）初始化个人清单、把 Antigravity 配置/插件/记忆加密打包到 U 盘、检查状态或执行异机降临与借机清痕还原。
+---
+
+# 随身哈基米 · AGY Pocket 技能指引
+
+当用户希望把自己的 Google Antigravity 环境（记忆、插件、客户端设置、MCP 配置、冷备规则与汉化套件）同步到 U 盘，或在异机执行降临/清痕时使用本技能。
+
+## 常用 CLI 命令
+
+脚本位于插件安装目录 `~/.gemini/config/plugins/agy-pocket/scripts/cli.mjs`（或源码仓 `scripts/cli.mjs`）：
+
+1. **初始化并自动盘点本机资产**：
+   ```bash
+   node scripts/cli.mjs init
+   ```
+   会在 `~/.agy-pocket/manifest.json` 生成个人清单（不覆盖已有文件），并列出侦测到的插件、记忆仓与路径。
+
+2. **打包或增量刷新到 U 盘目录**：
+   ```bash
+   node scripts/cli.mjs pack --dest <U盘目标目录> --with-runtime --use-gh-token
+   ```
+   - 交互提示输入并二次确认主口令（或自动化测试时传 `--passphrase`），配合 `--use-gh-token` 可在内存中直接从已登录的 `gh` CLI 读取 GitHub 令牌加密写入 `<U盘目标目录>/vault/`（绝不落盘明文）。
+   - 附带 `--with-runtime` 会拷贝本机 `node.exe` 与 `rclone.exe` 到 `runtime/`（已存在同尺寸同时间文件则自动跳过）。
+
+3. **查看状态（宿主锁、清单、U 盘包）**：
+   ```bash
+   node scripts/cli.mjs status --pocket <U盘目录>
+   ```
+
+4. **异机降临与借机清痕（通常直接在 U 盘双击 `.bat`）**：
+   - `01-一键降临（永久换机或临时借机）.bat`
+   - `02-借机结束一键清痕还原.bat`
+
+## 安全红线
+
+- **严禁将明文主口令、GitHub PAT 或 `rclone.conf` 内容写入仓库、`manifest.json`、日志或记忆账本**。
+- 在用户未明确确认前，**不要对真实宿主目录直接执行 `descend --mode guest` 或 `clean`**；演练验证应使用隔离临时目录或测试套件 `node --test test/all.test.mjs`。

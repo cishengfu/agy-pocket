@@ -1,0 +1,66 @@
+<div align="center">
+  <img src="./assets/logo.png" width="140" alt="随身哈基米 · AGY Pocket" />
+  <h1>随身哈基米 · AGY Pocket</h1>
+  <p>零第三方依赖、安全加密的 <strong>Google Antigravity</strong> U 盘随身转生与借机清痕还原套件</p>
+  <p>
+    <img src="https://img.shields.io/badge/version-v0.1.0-blue?style=flat-square" alt="version" />
+    <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="license" />
+    <img src="https://img.shields.io/badge/crypto-AES--256--GCM-orange?style=flat-square" alt="crypto" />
+    <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="node" />
+  </p>
+</div>
+
+把你的长期记忆账本（`agy-memory`）、全套插件生态、客户端偏好、MCP 配置、云备规则与汉化套件打包进 U 盘；换新电脑或临时借用朋友电脑时，双击批处理输入一次主口令即可完整降临，借机用完离开时再一键零残留清痕还原宿主。
+
+> 📖 延伸阅读：[详细原理、U 盘目录结构与双档清痕指南（docs/GUIDE.md）](./docs/GUIDE.md)
+
+## 核心特性
+
+1. **纯开源引擎 + 个人清单物理隔离**：
+   - 开源仓库仅包含通用打包/加解密/清痕引擎与 `manifest.example.json` 模板，**零硬编码个人用户名、仓库或令牌**；
+   - 你的私人清单保存在本机 `~/.agy-pocket/manifest.json`，密钥与快照则使用单口令加密存放在 U 盘 `vault/` 中。
+2. **单口令 AES-256-GCM 加密保险箱 + 离线兜底快照**：
+   - 使用 `scrypt (N=16384, r=8, p=1)` + `AES-256-GCM` 对 GitHub PAT、`rclone.conf`、私有清单与全量压缩快照 `.agyp` 加密；
+   - 打包结束自动执行**零明文泄露扫描**；断网时自动降级从加密离线快照恢复，有网络时通过一次性 `http.extraHeader` 拉取最新 Git 记忆仓（绝不将令牌写入 `.git/config`）。
+3. **双档智能边界 + 防覆盖双锁**：
+   - **临时借机模式（`guest`，推荐在他人电脑使用）**：
+     - 降临前先对宿主原有的 `~/.gemini/config/` 与 `~/.agy-memory/` 做原子快照（`host-backup/`），并在宿主与 U 盘同步落双锁，严禁二次覆盖宿主原备；
+     - 默认跳过写入 `rclone.conf`、跳过注册 Windows 计划任务、跳过汉化改包目录，且内存解密凭证**绝不落盘**；
+     - 借机结束双击清痕：先把新产生的记忆加密存回 U 盘（或同步云端），再彻底抹除个人文件并 100% 原子还原宿主原有配置。
+   - **永久换机模式（`permanent`）**：
+     - 恢复全量记忆、插件、客户端设置、模板化 `mcp_config.json`、`rclone.conf`、每日定时冷备计划任务及汉化套件目录。
+4. **跨机零报错适配与未来扩展留门**：
+   - 自动将外部 `mcp_config.json` 与**所有插件子目录内的 `mcp_config.json` / `hooks.json`**（如 `agy-memory`、`agy-scratchpad` 等）抽成 `{{USERPROFILE}}` / `{{NODE_EXE}}` 占位符并按目标机重写；
+   - 支持声明式 `capture.extraDataDirs`（默认纳入 `~/.agy-scratchpad` 与 `~/.agy-ctx-guard`），异机恢复与借机清痕均自动纳管增量与回滚；
+   - 异机还原时优先使用目标机系统 Node，缺失时无缝回退 U 盘自带的 `runtime/node.exe`，并自动跳过目标机上不存在本地依赖脚本的外部 MCP 服务；同时预留 `runtime/git/` 便携 MinGit 优先探测位，后续升级高速随身固态盘时零代码改动即可直连实时 Git。
+
+## 快速开始
+
+```bash
+# 1. 运行全量单元测试与借机/换机端到端仿真（纯临时目录隔离）
+node --test test/all.test.mjs
+
+# 2. 将插件壳安装到 ~/.gemini/config/plugins/agy-pocket
+node scripts/install.mjs
+
+# 3. 盘点本机资产并生成 ~/.agy-pocket/manifest.json
+node scripts/cli.mjs init
+
+# 4. 打包到 U 盘（含便携 node.exe + rclone.exe，并从已登录 gh 内存提取令牌，重复执行增量快刷）
+node scripts/cli.mjs pack --dest E:\AGY-Pocket --with-runtime --use-gh-token
+```
+
+## 目录与入口
+
+打包后的 U 盘根目录结构：
+
+```text
+E:\AGY-Pocket\
+├─ 01-一键降临（永久换机或临时借机）.bat
+├─ 02-借机结束一键清痕还原.bat
+├─ README-U盘说明.txt
+├─ runtime\          # 可选：便携 node.exe / rclone.exe
+├─ engine\           # 纯开源引擎副本
+├─ vault\            # AES-256-GCM 加密保险箱与离线快照
+└─ host-backup\      # 借机模式下的宿主原子备份与会话锁
+```

@@ -1,0 +1,13 @@
+{
+  "name": "agy-pocket",
+  "displayName": "随身哈基米 · AGY Pocket",
+  "version": "0.1.0",
+  "logo": "assets/logo.png",
+  "description": "随身哈基米（AGY Pocket）：Google Antigravity 零依赖 U 盘随身转生与沙箱清痕套件。支持单口令 AES-256-GCM 加密保险箱、路径模板化、便携运行时打包、永久换机全量恢复，以及借用他人电脑前后的原子快照与一键零残留清痕还原。",
+  "suggestedPrompts": [
+    "帮我初始化 ~/.agy-pocket/manifest.json 并盘点当前可打包的插件与设置",
+    "把当前 Antigravity 配置、插件与记忆打包刷新到我的 U 盘目录",
+    "查看当前 U 盘随身包与借机锁定状态（status）",
+    "用隔离临时目录演练一次借机降临与一键清痕还原"
+  ]
+}
