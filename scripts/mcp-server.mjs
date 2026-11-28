@@ -6,7 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { ejectRemovableDrive, openFolderInExplorer } from '../lib/drives.mjs';
 import { clearSavedPassphrase } from '../lib/keychain.mjs';
 import {
-  buildPanelStatus,
+  buildPanelStatusAsync,
+  cleanMergedDeltasFromPanel,
+  invalidatePanelCache,
+  mergeGuestDeltasFromPanel,
+  previewGuestDeltasFromPanel,
   saveManifestFromPanel,
   syncPocketFromPanel,
   verifyPocketVault,
@@ -97,6 +101,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         destDir: { type: 'string' },
+        force: { type: 'boolean' },
       },
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -178,6 +183,46 @@ const TOOLS = [
     },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'pocket_ui_preview_deltas',
+    description: '（仅面板调用）只读预览借机增量包与主力机的差异计划（不改写文件）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        destDir: { type: 'string' },
+        passphrase: { type: 'string' },
+        fileNames: { type: 'array', items: { type: 'string' } },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'pocket_ui_merge_deltas',
+    description: '（仅面板调用）一键合并借机增量包回主力机记忆与随笔，并归档轮转旧增量。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        destDir: { type: 'string' },
+        passphrase: { type: 'string' },
+        fileNames: { type: 'array', items: { type: 'string' } },
+        gitPush: { type: 'boolean' },
+        keepMerged: { type: 'number' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'pocket_ui_clean_merged_deltas',
+    description: '（仅面板调用）清理 U 盘 vault/merged/ 历史已合并增量归档。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        destDir: { type: 'string' },
+        keep: { type: 'number' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ];
 
 function writeRpc(msg) {
@@ -222,7 +267,10 @@ function formatStatusText(status) {
     lines.push(`- 上次同步时间：${status.selectedPocket.lastPackedAt}`);
   }
   if (status.selectedPocket?.guestDeltas?.length > 0) {
-    lines.push(`- 发现借机带回增量包：${status.selectedPocket.guestDeltas.length} 份`);
+    lines.push(`- 发现待合并借机增量包：${status.selectedPocket.guestDeltas.length} 份`);
+  }
+  if (status.selectedPocket?.mergedDeltas?.length > 0) {
+    lines.push(`- 历史已归档增量包：${status.selectedPocket.mergedDeltas.length} 份`);
   }
   return lines.join('\n');
 }
@@ -230,7 +278,7 @@ function formatStatusText(status) {
 async function handleToolCall(name, args = {}) {
   if (name === 'pocket_panel') {
     const initialTab = ['sync', 'manifest', 'verify'].includes(args.tab) ? args.tab : 'sync';
-    const status = buildPanelStatus({
+    const status = await buildPanelStatusAsync({
       destDir: args.destDir,
       sessionPassphrase,
     });
@@ -241,7 +289,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'pocket_status') {
-    const status = buildPanelStatus({
+    const status = await buildPanelStatusAsync({
       destDir: args.destDir,
       sessionPassphrase,
     });
@@ -249,9 +297,10 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'pocket_ui_status') {
-    const status = buildPanelStatus({
+    const status = await buildPanelStatusAsync({
       destDir: args.destDir,
       sessionPassphrase,
+      forceRefresh: args.force === true,
     });
     return appResult(status.statusMessage, status);
   }
@@ -277,9 +326,11 @@ async function handleToolCall(name, args = {}) {
     }
     // 剥离内部口令字段，严禁返回给前端或日志
     const { effectivePassphrase: _ignored, ...safeSync } = syncRes;
-    const status = buildPanelStatus({
+    invalidatePanelCache();
+    const status = await buildPanelStatusAsync({
       destDir: safeSync.destDir,
       sessionPassphrase,
+      forceRefresh: true,
     });
     const payload = { ...safeSync, status };
     return appResult(
@@ -305,14 +356,16 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'pocket_ui_save_manifest') {
     const res = saveManifestFromPanel(args);
-    const status = buildPanelStatus({ sessionPassphrase });
+    invalidatePanelCache();
+    const status = await buildPanelStatusAsync({ sessionPassphrase, forceRefresh: true });
     return appResult('已保存个人资产清单', { ...res, status });
   }
 
   if (name === 'pocket_ui_forget_passphrase') {
     sessionPassphrase = '';
     const cleared = clearSavedPassphrase();
-    const status = buildPanelStatus({ sessionPassphrase });
+    invalidatePanelCache();
+    const status = await buildPanelStatusAsync({ sessionPassphrase, forceRefresh: true });
     return appResult('已清除本机记住的主口令', { ...cleared, status });
   }
 
@@ -323,8 +376,87 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'pocket_ui_eject_drive') {
     const res = ejectRemovableDrive(args.deviceId);
-    const status = buildPanelStatus({ sessionPassphrase });
+    invalidatePanelCache();
+    const status = await buildPanelStatusAsync({ sessionPassphrase, forceRefresh: true });
     return appResult(res.message, { ...res, status });
+  }
+
+  if (name === 'pocket_ui_preview_deltas') {
+    let previewRes;
+    try {
+      previewRes = previewGuestDeltasFromPanel({
+        destDir: args.destDir,
+        passphrase: args.passphrase,
+        fileNames: args.fileNames,
+        sessionPassphrase,
+      });
+    } catch (err) {
+      if (err?.code === 'PASSPHRASE_REQUIRED') {
+        return appResult(
+          err.message,
+          { ok: false, code: 'PASSPHRASE_REQUIRED', message: err.message },
+          false
+        );
+      }
+      throw err;
+    }
+    if (previewRes.effectivePassphrase) {
+      sessionPassphrase = previewRes.effectivePassphrase;
+    }
+    const { effectivePassphrase: _ignored, ...safePreview } = previewRes;
+    return appResult(
+      safePreview.empty
+        ? '当前没有待合并的借机增量包'
+        : `差异预览完成：新增 ${safePreview.summary.totalAdd}、更新 ${safePreview.summary.totalUpdate}、跳过重复 ${safePreview.summary.totalSkip}`,
+      safePreview
+    );
+  }
+
+  if (name === 'pocket_ui_merge_deltas') {
+    const mergeRes = mergeGuestDeltasFromPanel({
+      destDir: args.destDir,
+      passphrase: args.passphrase,
+      fileNames: args.fileNames,
+      gitPush: args.gitPush,
+      keepMerged: args.keepMerged,
+      sessionPassphrase,
+    });
+    if (!mergeRes.ok) {
+      return appResult(mergeRes.message || '增量合并失败', mergeRes, false);
+    }
+    if (mergeRes.effectivePassphrase) {
+      sessionPassphrase = mergeRes.effectivePassphrase;
+    }
+    const { effectivePassphrase: _ignored, ...safeMerge } = mergeRes;
+    invalidatePanelCache();
+    const status = await buildPanelStatusAsync({
+      destDir: safeMerge.pocketDir || args.destDir,
+      sessionPassphrase,
+      forceRefresh: true,
+    });
+    return appResult(
+      safeMerge.empty
+        ? '当前没有待合并的借机增量包'
+        : `已完成增量合并归巢：新增 ${safeMerge.summary.totalAdd}、更新 ${safeMerge.summary.totalUpdate}、归档 ${safeMerge.archivedFiles.length} 份`,
+      { ...safeMerge, status }
+    );
+  }
+
+  if (name === 'pocket_ui_clean_merged_deltas') {
+    const cleanRes = cleanMergedDeltasFromPanel({
+      destDir: args.destDir,
+      keep: args.keep,
+    });
+    invalidatePanelCache();
+    const status = await buildPanelStatusAsync({
+      destDir: args.destDir,
+      sessionPassphrase,
+      forceRefresh: true,
+    });
+    return appResult(
+      `已清理 ${cleanRes.removedFiles.length} 份历史归档增量包`,
+      { ...cleanRes, status }
+    );
   }
 
   return textResult(`未知工具：${name}`, true);

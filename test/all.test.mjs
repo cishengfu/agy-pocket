@@ -14,6 +14,7 @@ import {
 import { discoverLocalProfile, packPocket } from '../lib/collector.mjs';
 import { decryptBuffer, decryptJson, encryptBuffer, encryptJson } from '../lib/crypto-vault.mjs';
 import { checkDirWritable, ejectRemovableDrive, inspectPocketDir, openFolderInExplorer } from '../lib/drives.mjs';
+import { applyDeltaMerge, planDeltaMerge, pruneMergedDeltas } from '../lib/delta-merge.mjs';
 import { getActiveSessionPath, getGuestLockPath, restoreHostAndClean } from '../lib/guest-guard.mjs';
 import {
   clearSavedPassphrase,
@@ -25,7 +26,12 @@ import {
 import { createDefaultManifest, readManifest, writeManifest } from '../lib/manifest.mjs';
 import {
   buildPanelStatus,
+  buildPanelStatusAsync,
+  cleanMergedDeltasFromPanel,
   detectLocalChanges,
+  invalidatePanelCache,
+  mergeGuestDeltasFromPanel,
+  previewGuestDeltasFromPanel,
   saveManifestFromPanel,
   syncPocketFromPanel,
   verifyPocketVault,
@@ -969,7 +975,493 @@ test('mcp-server: initialize / tools/list / resources/read / pocket_status JSON-
 
     const statusText = lines[3].result.content[0].text;
     assert.equal(statusText.includes('随身哈基米状态'), true);
+    const uiMergeTool = tools.find((t) => t.name === 'pocket_ui_merge_deltas');
+    assert.deepEqual(uiMergeTool?._meta?.ui?.visibility, ['app']);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function writeEncryptedDeltaFile(pocketDir, fileName, entries, meta, passphrase) {
+  const vaultDir = path.join(pocketDir, 'vault');
+  fs.mkdirSync(vaultDir, { recursive: true });
+  const buf = packEntriesToBuffer(entries, meta);
+  const enc = encryptBuffer(buf, passphrase);
+  const outPath = path.join(vaultDir, fileName);
+  fs.writeFileSync(outPath, enc);
+  return outPath;
+}
+
+test('delta-merge: 核心去重合并、墓碑事件、防杂文件、.pre-merge.bak、冲突保留与 Git 容错', () => {
+  const dir = makeTempDir('agyp-merge-core-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb', 'AGY-Pocket');
+    const passphrase = 'MergeTestPassword!2026';
+    const memDir = path.join(mainHost.env.homeDir, '.agy-memory');
+    const scratchNotesDir = path.join(mainHost.env.homeDir, '.agy-scratchpad', 'notes');
+
+    // 给主力机补充更丰富基线数据
+    fs.mkdirSync(path.join(memDir, '.git'), { recursive: true });
+    fs.writeFileSync(
+      path.join(memDir, 'preferences.md'),
+      '# 跨工作区协作偏好\n\n- 沟通语言 — 简体中文（更新：2026-11-27）\n- 代码风格 — 保持函数简洁（更新：2026-11-28）\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(memDir, 'projects.md'),
+      [
+        '# 跨工作区项目地图',
+        '',
+        '## [演示项目]',
+        '- **现状**：主力机旧状态',
+        '- **更新时间**：2026-11-27 10:00',
+        '',
+        '## [主力更新项目]',
+        '- **现状**：主力机刚更新过的新状态',
+        '- **更新时间**：2026-11-29 01:30',
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(memDir, 'topics', '中文主题.md'),
+      '---\ntitle: 中文主题\nupdated: 2026-11-27\n---\n\n主力机旧主题正文\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(memDir, 'topics', '同日冲突主题.md'),
+      '---\ntitle: 同日冲突主题\nupdated: 2026-11-29\n---\n\n主力机版本段落A\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(scratchNotesDir, 'idea-1.md'),
+      [
+        '---',
+        'id: "idea-1"',
+        'title: "随笔灵感1"',
+        'status: "pending"',
+        'updatedAt: "2026-11-27T10:00:00+08:00"',
+        '---',
+        '',
+        '旧版随笔正文',
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(scratchNotesDir, 'idea-local-newer.md'),
+      [
+        '---',
+        'id: "idea-local-newer"',
+        'title: "主力较新随笔"',
+        'status: "discussing"',
+        'updatedAt: "2026-11-29T02:00:00+08:00"',
+        '---',
+        '',
+        '主力机最新补充内容',
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    const origDeviceJson = fs.readFileSync(path.join(memDir, 'device.json'), 'utf8');
+    const origStateJson = fs.readFileSync(path.join(memDir, 'state.json'), 'utf8');
+
+    // 构造第 1 份借机增量包
+    writeEncryptedDeltaFile(
+      pocketDir,
+      'guest-delta-20261129-001000.agyp.enc',
+      [
+        {
+          relPath: 'memory/memories/d-host1.jsonl',
+          data: JSON.stringify({ id: 'mem-1', summary: '主机测试记忆' }) + '\n',
+        },
+        {
+          relPath: 'memory/memories/d-guestA.jsonl',
+          data: [
+            JSON.stringify({ id: 'mem-g1', workspace: 'demo', summary: '借机新增第一条' }),
+            JSON.stringify({ type: 'forget', targetId: 'mem-1', ts: '2026-11-29T00:05:00+08:00', reason: '借机已废弃' }),
+          ].join('\n') + '\n',
+        },
+        {
+          relPath: 'memory/device.json',
+          data: '{"deviceId":"d-guestA-pollute"}',
+        },
+        {
+          relPath: 'memory/state.json',
+          data: '{"onboardingShown":false}',
+        },
+        {
+          relPath: 'memory/projects.md',
+          data: [
+            '## [演示项目]',
+            '- **现状**：借机第1次更新',
+            '- **更新时间**：2026-11-28 12:00',
+            '',
+            '## [主力更新项目]',
+            '- **现状**：借机较旧版本不应覆盖',
+            '- **更新时间**：2026-11-28 20:00',
+            '',
+          ].join('\n'),
+        },
+      ],
+      { capturedAt: '2026-11-29T00:10:00Z', fromGuestHost: 'GUEST-A' },
+      passphrase
+    );
+
+    // 构造第 2 份更新的借机增量包（覆盖第1份中同项目较旧版本、新增第2条记忆、更新随笔与主题页）
+    writeEncryptedDeltaFile(
+      pocketDir,
+      'guest-delta-20261129-010000.agyp.enc',
+      [
+        {
+          relPath: 'memory/memories/d-guestA.jsonl',
+          data: [
+            JSON.stringify({ id: 'mem-g1', workspace: 'demo', summary: '借机新增第一条' }), // 跨包重复 id
+            JSON.stringify({ id: 'mem-g2', workspace: 'demo', summary: '借机新增第二条' }),
+            JSON.stringify({ type: 'forget', targetId: 'mem-1', ts: '2026-11-29T00:05:00+08:00', reason: '借机已废弃' }), // 跨包重复事件
+          ].join('\n') + '\n',
+        },
+        {
+          relPath: 'memory/projects.md',
+          data: [
+            '## [演示项目]',
+            '- **现状**：借机第2次最新状态',
+            '- **更新时间**：2026-11-29 00:50',
+            '',
+            '## [借机新开项目]',
+            '- **现状**：全新工作区',
+            '- **更新时间**：2026-11-29 00:55',
+            '',
+          ].join('\n'),
+        },
+        {
+          relPath: 'memory/preferences.md',
+          data: [
+            '- 沟通语言 — 简体中文（更新：2026-11-27）',
+            '- 代码风格 — 保持函数简洁与单测全绿（更新：2026-11-29）',
+            '- 睡前收尾 — 写完再睡（更新：2026-11-29）',
+          ].join('\n') + '\n',
+        },
+        {
+          relPath: 'memory/topics/中文主题.md',
+          data: '---\ntitle: 中文主题\nupdated: 2026-11-29\n---\n\n借机扩写后的最新主题正文\n',
+        },
+        {
+          relPath: 'memory/topics/同日冲突主题.md',
+          data: '---\ntitle: 同日冲突主题\nupdated: 2026-11-29\n---\n\n借机版本另一段话B\n',
+        },
+        {
+          relPath: 'memory/topics/全新主题.md',
+          data: '---\ntitle: 全新主题\nupdated: 2026-11-29\n---\n\n借机新建主题\n',
+        },
+        {
+          relPath: 'extra-data/agy-scratchpad/notes/idea-1.md',
+          data: '---\nid: "idea-1"\ntitle: "随笔灵感1"\nupdatedAt: "2026-11-29T00:40:00+08:00"\n---\n\n借机更新后的随笔正文\n',
+        },
+        {
+          relPath: 'extra-data/agy-scratchpad/notes/idea-local-newer.md',
+          data: '---\nid: "idea-local-newer"\ntitle: "主力较新随笔"\nupdatedAt: "2026-11-28T10:00:00+08:00"\n---\n\n较旧版本不应覆盖\n',
+        },
+        {
+          relPath: 'extra-data/agy-scratchpad/notes/idea-guest-only.md',
+          data: '---\nid: "idea-guest-only"\ntitle: "借机新灵感"\nupdatedAt: "2026-11-29T00:45:00+08:00"\n---\n\n全新随笔\n',
+        },
+      ],
+      { capturedAt: '2026-11-29T01:00:00Z', fromGuestHost: 'GUEST-B' },
+      passphrase
+    );
+
+    // 1. 先跑只读预演，确认绝不修改本地与 U 盘
+    const plan = planDeltaMerge({ pocketDir, passphrase, env: mainHost.env });
+    assert.equal(plan.ok, true);
+    assert.equal(plan.summary.deltaCount, 2);
+    assert.equal(plan.summary.memoryRecordsAdd, 2); // mem-g1, mem-g2
+    assert.equal(plan.summary.memoryEventsAdd, 1); // forget mem-1
+    assert.equal(plan.summary.projectsAdd, 1);
+    assert.equal(plan.summary.projectsUpdate, 1);
+    assert.equal(plan.summary.preferencesAdd, 1);
+    assert.equal(plan.summary.preferencesUpdate, 1);
+    assert.equal(plan.summary.topicsAdd, 1);
+    assert.equal(plan.summary.topicsUpdate, 1);
+    assert.equal(plan.summary.scratchpadAdd, 1);
+    assert.equal(plan.summary.scratchpadUpdate, 1);
+    assert.equal(plan.summary.conflictsKeptLocal >= 1, true);
+    assert.equal(fs.existsSync(path.join(memDir, 'memories', 'd-guestA.jsonl')), false);
+
+    // 2. 真实合并归巢（同时测试 git push 失败不回滚本地数据）
+    const gitCalls = [];
+    const mergeRes = applyDeltaMerge({
+      pocketDir,
+      passphrase,
+      env: mainHost.env,
+      gitPush: true,
+      gitRunner: (args) => {
+        gitCalls.push(args.join(' '));
+        if (args[0] === 'status') return { ok: true, stdout: 'M projects.md\n' };
+        if (args[0] === 'push') return { ok: false, stderr: 'network timeout' };
+        return { ok: true, stdout: '' };
+      },
+    });
+    assert.equal(mergeRes.ok, true);
+    assert.equal(mergeRes.archivedFiles.length, 2);
+    assert.equal(mergeRes.gitSync.attempted, true);
+    assert.equal(mergeRes.gitSync.ok, false);
+    assert.equal(mergeRes.warnings.some((w) => w.includes('network timeout')), true);
+    assert.equal(gitCalls.includes('add -A'), true);
+
+    // 3. 验证主力机落盘内容：device.json/state.json 完好，新增记忆/墓碑精确，无重复
+    assert.equal(fs.readFileSync(path.join(memDir, 'device.json'), 'utf8'), origDeviceJson);
+    assert.equal(fs.readFileSync(path.join(memDir, 'state.json'), 'utf8'), origStateJson);
+    const guestShardLines = fs
+      .readFileSync(path.join(memDir, 'memories', 'd-guestA.jsonl'), 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l));
+    assert.equal(guestShardLines.length, 3); // mem-g1, forget(mem-1), mem-g2
+
+    const projectsNow = fs.readFileSync(path.join(memDir, 'projects.md'), 'utf8');
+    assert.equal(projectsNow.includes('借机第2次最新状态'), true);
+    assert.equal(projectsNow.includes('主力机刚更新过的新状态'), true);
+    assert.equal(projectsNow.includes('借机新开项目'), true);
+    assert.equal(fs.existsSync(path.join(memDir, 'projects.md.pre-merge.bak')), true);
+
+    const prefsNow = fs.readFileSync(path.join(memDir, 'preferences.md'), 'utf8');
+    assert.equal(prefsNow.includes('保持函数简洁与单测全绿'), true);
+    assert.equal(prefsNow.includes('写完再睡'), true);
+    assert.equal(fs.existsSync(path.join(memDir, 'preferences.md.pre-merge.bak')), true);
+
+    // 主题页：新旧更新 + 同日冲突保守保留主力机 + .pre-merge.bak
+    assert.equal(
+      fs.readFileSync(path.join(memDir, 'topics', '中文主题.md'), 'utf8').includes('借机扩写后的最新主题正文'),
+      true
+    );
+    assert.equal(
+      fs.readFileSync(path.join(memDir, 'topics', '同日冲突主题.md'), 'utf8').includes('主力机版本段落A'),
+      true
+    );
+    assert.equal(fs.existsSync(path.join(memDir, 'topics', '全新主题.md')), true);
+    assert.equal(fs.existsSync(path.join(memDir, 'topics', '中文主题.md.pre-merge.bak')), true);
+
+    // 灵感随笔：更新 + .merge-backups 备份（notes/ 下无 .bak 污染） + 保留主力较新
+    assert.equal(
+      fs.readFileSync(path.join(scratchNotesDir, 'idea-1.md'), 'utf8').includes('借机更新后的随笔正文'),
+      true
+    );
+    assert.equal(
+      fs.readFileSync(path.join(scratchNotesDir, 'idea-local-newer.md'), 'utf8').includes('主力机最新补充内容'),
+      true
+    );
+    assert.equal(fs.existsSync(path.join(scratchNotesDir, 'idea-guest-only.md')), true);
+    assert.equal(
+      fs.existsSync(path.join(mainHost.env.homeDir, '.agy-scratchpad', '.merge-backups', 'idea-1.pre-merge.bak')),
+      true
+    );
+    assert.equal(
+      fs.readdirSync(scratchNotesDir).some((f) => f.endsWith('.bak')),
+      false
+    );
+
+    // 4. 增量包已移入 vault/merged/，再次预演为空（幂等）
+    assert.equal(fs.existsSync(path.join(pocketDir, 'vault', 'merged', 'guest-delta-20261129-001000.agyp.enc')), true);
+    assert.equal(fs.existsSync(path.join(pocketDir, 'vault', 'merged', 'guest-delta-20261129-010000.agyp.enc')), true);
+    const secondPlan = planDeltaMerge({ pocketDir, passphrase, env: mainHost.env });
+    assert.equal(secondPlan.empty, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('delta-merge: 历史归档自动轮转保留最近 10 份，并支持一键清空防止尾大不掉', () => {
+  const dir = makeTempDir('agyp-merge-prune-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb', 'AGY-Pocket');
+    const passphrase = 'PrunePassword!2026';
+    const mergedDir = path.join(pocketDir, 'vault', 'merged');
+    fs.mkdirSync(mergedDir, { recursive: true });
+
+    // 预先放置 12 份历史归档（000001 ~ 000012）
+    for (let i = 1; i <= 12; i++) {
+      const hh = String(i).padStart(2, '0');
+      const name = `guest-delta-20261128-${hh}0000.agyp.enc`;
+      fs.writeFileSync(path.join(mergedDir, name), `ARCHIVE_${i}`, 'utf8');
+    }
+
+    // 放入 1 份待合并新增量包，执行 merge（默认 keepMerged=10）
+    writeEncryptedDeltaFile(
+      pocketDir,
+      'guest-delta-20261129-020000.agyp.enc',
+      [
+        {
+          relPath: 'memory/memories/d-guestP.jsonl',
+          data: JSON.stringify({ id: 'mem-prune-1', summary: '新归档触发轮转' }) + '\n',
+        },
+      ],
+      { capturedAt: '2026-11-29T02:00:00Z', fromGuestHost: 'GUEST-P' },
+      passphrase
+    );
+
+    const mergeRes = applyDeltaMerge({
+      pocketDir,
+      passphrase,
+      env: mainHost.env,
+      keepMerged: 10,
+    });
+    assert.equal(mergeRes.ok, true);
+    assert.equal(mergeRes.prunedMerged.removedFiles.length, 3); // 12 + 1 - 10 = 3 份最老被清
+    assert.equal(mergeRes.prunedMerged.remainingCount, 10);
+    assert.equal(fs.existsSync(path.join(mergedDir, 'guest-delta-20261128-010000.agyp.enc')), false);
+    assert.equal(fs.existsSync(path.join(mergedDir, 'guest-delta-20261129-020000.agyp.enc')), true);
+
+    // 面板/API 一键清空全部历史归档
+    const cleanRes = pruneMergedDeltas(pocketDir, { keep: 0 });
+    assert.equal(cleanRes.removedFiles.length, 10);
+    assert.equal(cleanRes.remainingCount, 0);
+    assert.equal(inspectPocketDir(pocketDir).mergedDeltas.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('panel-service: 借机增量预览/合并/清理与借机锁安全拦截', () => {
+  const dir = makeTempDir('agyp-panel-merge-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb', 'AGY-Pocket');
+    const passphrase = 'PanelMergePass!2026';
+
+    writeEncryptedDeltaFile(
+      pocketDir,
+      'guest-delta-20261129-030000.agyp.enc',
+      [
+        {
+          relPath: 'memory/memories/d-guestPanel.jsonl',
+          data: JSON.stringify({ id: 'mem-panel-1', summary: '面板合并测试记忆' }) + '\n',
+        },
+      ],
+      { capturedAt: '2026-11-29T03:00:00Z', fromGuestHost: 'GUEST-UI' },
+      passphrase
+    );
+
+    // 1. 缺口令拦截
+    assert.throws(
+      () => previewGuestDeltasFromPanel({ destDir: pocketDir, env: mainHost.env }),
+      (err) => err?.code === 'PASSPHRASE_REQUIRED'
+    );
+    const noPassMerge = mergeGuestDeltasFromPanel({ destDir: pocketDir, env: mainHost.env });
+    assert.equal(noPassMerge.ok, false);
+    assert.equal(noPassMerge.code, 'PASSPHRASE_REQUIRED');
+
+    // 2. 借机锁态拦截合并
+    const lockPath = getGuestLockPath(mainHost.env);
+    fs.writeFileSync(lockPath, JSON.stringify({ hostName: 'FRIEND-PC' }), 'utf8');
+    const lockedMerge = mergeGuestDeltasFromPanel({
+      destDir: pocketDir,
+      passphrase,
+      env: mainHost.env,
+    });
+    assert.equal(lockedMerge.ok, false);
+    assert.equal(lockedMerge.code, 'GUEST_LOCKED');
+    fs.rmSync(lockPath, { force: true });
+
+    // 3. 正常预览 + 合并 + 清空历史归档，且返回值不暴露 _internalPlan 与明文口令
+    const preview = previewGuestDeltasFromPanel({
+      destDir: pocketDir,
+      passphrase,
+      env: mainHost.env,
+    });
+    assert.equal(preview.ok, true);
+    assert.equal(preview.summary.memoryRecordsAdd, 1);
+    assert.equal('_internalPlan' in preview, false);
+
+    const merged = mergeGuestDeltasFromPanel({
+      destDir: pocketDir,
+      passphrase,
+      env: mainHost.env,
+    });
+    assert.equal(merged.ok, true);
+    assert.equal(merged.archivedFiles.length, 1);
+
+    const inspected = inspectPocketDir(pocketDir);
+    assert.equal(inspected.guestDeltas.length, 0);
+    assert.equal(inspected.mergedDeltas.length, 1);
+
+    const cleaned = cleanMergedDeltasFromPanel({ destDir: pocketDir, keep: 0 });
+    assert.equal(cleaned.removedFiles.length, 1);
+    assert.equal(inspectPocketDir(pocketDir).mergedDeltas.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('panel-service: buildPanelStatusAsync 并发去重、短缓存命中与强制刷新失效', async () => {
+  const dir = makeTempDir('agyp-async-cache-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    invalidatePanelCache({ includeGh: true });
+
+    let psCalls = 0;
+    const asyncMockPs = async () => {
+      psCalls += 1;
+      await new Promise((r) => setTimeout(r, 20));
+      return { ok: true, stdout: '[]', stderr: '' };
+    };
+
+    // 并发发起 3 次状态请求，应共享同一次在途探测
+    const [s1, s2, s3] = await Promise.all([
+      buildPanelStatusAsync({
+        env: mainHost.env,
+        psRunner: asyncMockPs,
+        ghTokenReader: () => '',
+        useCache: true,
+      }),
+      buildPanelStatusAsync({
+        env: mainHost.env,
+        psRunner: asyncMockPs,
+        ghTokenReader: () => '',
+        useCache: true,
+      }),
+      buildPanelStatusAsync({
+        env: mainHost.env,
+        psRunner: asyncMockPs,
+        ghTokenReader: () => '',
+        useCache: true,
+      }),
+    ]);
+    assert.equal(psCalls, 1);
+    assert.equal(s1.statusLevel, 'no_usb');
+    assert.equal(s2.statusLevel, 'no_usb');
+    assert.equal(s3.statusLevel, 'no_usb');
+
+    // 5 秒内再次调用应直接命中缓存，不拉起新探测
+    await buildPanelStatusAsync({
+      env: mainHost.env,
+      psRunner: asyncMockPs,
+      ghTokenReader: () => '',
+      useCache: true,
+    });
+    assert.equal(psCalls, 1);
+
+    // 传入 forceRefresh: true 或 invalidatePanelCache() 应触发新一轮扫描
+    await buildPanelStatusAsync({
+      env: mainHost.env,
+      psRunner: asyncMockPs,
+      ghTokenReader: () => '',
+      useCache: true,
+      forceRefresh: true,
+    });
+    assert.equal(psCalls, 2);
+
+    invalidatePanelCache();
+    await buildPanelStatusAsync({
+      env: mainHost.env,
+      psRunner: asyncMockPs,
+      ghTokenReader: () => '',
+      useCache: true,
+    });
+    assert.equal(psCalls, 3);
+  } finally {
+    invalidatePanelCache({ includeGh: true });
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

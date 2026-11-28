@@ -38,6 +38,14 @@ description: 使用随身哈基米（AGY Pocket）打开侧边栏 U 盘控制中
    - `01-一键降临（永久换机或临时借机）.bat`
    - `02-借机结束一键清痕还原.bat`
 
+5. **借机增量一键合并归巢与归档清理（回到主力机后）**：
+   - 在侧边栏「验包与增量」页可直接「预览差异（只读）」并「一键合并归巢」，自动去重合并记忆分片、墓碑事件、项目地图、偏好、主题页与灵感随笔（覆盖前自动留 `.pre-merge.bak`，可选自动 `git push`），已合并增量包自动移入 `vault/merged/` 并轮转保留最近 10 份，也可一键清空历史归档。
+   - 对应 CLI：
+     ```bash
+     node scripts/cli.mjs merge --pocket <U盘目录> [--dry-run] [--git-push] [--keep-merged 10]
+     node scripts/cli.mjs clean-merged --pocket <U盘目录> [--keep 0]
+     ```
+
 ## 安全红线
 
 - **严禁将明文主口令、GitHub PAT 或 `rclone.conf` 内容写入仓库、`manifest.json`、日志或记忆账本**。

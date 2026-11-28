@@ -3,6 +3,12 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { discoverLocalProfile, packPocket } from '../lib/collector.mjs';
+import {
+  DEFAULT_KEEP_MERGED,
+  applyDeltaMerge,
+  planDeltaMerge,
+  pruneMergedDeltas,
+} from '../lib/delta-merge.mjs';
 import { getActiveSessionPath, getGuestLockPath, restoreHostAndClean } from '../lib/guest-guard.mjs';
 import { getManifestPath, readManifest, writeManifest } from '../lib/manifest.mjs';
 import { resolveEnv } from '../lib/paths.mjs';
@@ -204,12 +210,60 @@ async function main() {
     return;
   }
 
+  if (cmd === 'merge') {
+    const pocketDir = String(flags.pocket || '').trim();
+    if (!pocketDir) throw new Error('请通过 --pocket <U盘目录> 指定随身包路径');
+    const passphrase =
+      typeof flags.passphrase === 'string'
+        ? flags.passphrase
+        : await promptHidden('请输入 U 盘保险箱主口令: ');
+
+    if (flags['dry-run'] === true) {
+      const plan = planDeltaMerge({
+        pocketDir,
+        passphrase,
+        env,
+        manifest: readManifest(env),
+      });
+      const { _internalPlan: _ignored, ...safePlan } = plan;
+      console.log(JSON.stringify(safePlan, null, 2));
+      return;
+    }
+
+    const keepMerged =
+      flags['keep-merged'] !== undefined
+        ? Math.max(0, Math.floor(Number(flags['keep-merged']) || 0))
+        : DEFAULT_KEEP_MERGED;
+    const res = applyDeltaMerge({
+      pocketDir,
+      passphrase,
+      env,
+      manifest: readManifest(env),
+      keepMerged,
+      gitPush: flags['git-push'] === true,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === 'clean-merged') {
+    const pocketDir = String(flags.pocket || '').trim();
+    if (!pocketDir) throw new Error('请通过 --pocket <U盘目录> 指定随身包路径');
+    const keep =
+      flags.keep !== undefined ? Math.max(0, Math.floor(Number(flags.keep) || 0)) : 0;
+    const res = pruneMergedDeltas(pocketDir, { keep });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
   console.log('随身哈基米（AGY Pocket）CLI 用法:');
   console.log('  node scripts/cli.mjs init [--force]');
   console.log('  node scripts/cli.mjs pack --dest <目录> [--with-runtime] [--use-gh-token] [--passphrase <口令>]');
   console.log('  node scripts/cli.mjs status [--pocket <目录>]');
   console.log('  node scripts/cli.mjs descend --pocket <目录> [--mode guest|permanent] [--source auto|offline|online]');
   console.log('  node scripts/cli.mjs clean --pocket <目录> [--force]');
+  console.log('  node scripts/cli.mjs merge --pocket <目录> [--dry-run] [--git-push] [--keep-merged <N>] [--passphrase <口令>]');
+  console.log('  node scripts/cli.mjs clean-merged --pocket <目录> [--keep <N>]');
 }
 
 main().catch((err) => {

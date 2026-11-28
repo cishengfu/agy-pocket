@@ -36,6 +36,12 @@ const state = {
   syncResult: null,
   verifyResult: null,
   verifyPassphraseInput: '',
+  deltaPreview: null,
+  deltaMergeResult: null,
+  previewingDeltas: false,
+  mergingDeltas: false,
+  cleaningMerged: false,
+  autoGitPushOnMerge: true,
   loading: true,
   syncing: false,
   verifying: false,
@@ -48,7 +54,7 @@ const state = {
   fallbackTimer: null,
 };
 
-const app = new App({ name: 'agy-pocket-panel', version: '0.2.0' }, {});
+const app = new App({ name: 'agy-pocket-panel', version: '0.3.0' }, {});
 
 function escapeHtml(raw) {
   return String(raw ?? '')
@@ -146,13 +152,17 @@ function applyStatus(status) {
   }
 }
 
-async function refreshStatus(destDirOverride) {
+async function refreshStatus(destDirOverride, force = false) {
   state.loading = true;
   state.error = '';
   render();
   try {
     const target = destDirOverride !== undefined ? destDirOverride : state.selectedDestDir;
-    const status = await callAppTool('pocket_ui_status', target ? { destDir: target } : {});
+    const args = {
+      ...(target ? { destDir: target } : {}),
+      ...(force ? { force: true } : {}),
+    };
+    const status = await callAppTool('pocket_ui_status', args);
     applyStatus(status);
   } catch (err) {
     state.error = err?.message || '扫描 U 盘状态失败';
@@ -240,6 +250,105 @@ async function runVerify() {
     showToast(err?.message || '验包失败');
   } finally {
     state.verifying = false;
+    render();
+  }
+}
+
+async function runDeltaPreview() {
+  if (!state.selectedDestDir) {
+    showToast('请先选中一个随身包目录');
+    return;
+  }
+  state.previewingDeltas = true;
+  state.deltaMergeResult = null;
+  render();
+  try {
+    const res = await callAppTool('pocket_ui_preview_deltas', {
+      destDir: state.selectedDestDir,
+      ...(state.verifyPassphraseInput ? { passphrase: state.verifyPassphraseInput } : {}),
+    });
+    if (res && res.ok === false) {
+      if (res.code === 'PASSPHRASE_REQUIRED') {
+        showToast('请先在上方输入框填入主口令');
+      } else {
+        showToast(res.message || '差异预览失败');
+      }
+      state.deltaPreview = res;
+      return;
+    }
+    state.deltaPreview = res;
+    if (res?.empty) {
+      showToast('当前没有待合并的增量包');
+    } else {
+      const s = res?.summary || {};
+      showToast(`预览完成：新增 ${s.totalAdd || 0}、更新 ${s.totalUpdate || 0}、跳过 ${s.totalSkip || 0}`);
+    }
+  } catch (err) {
+    state.deltaPreview = { ok: false, message: err?.message || '差异预览失败' };
+    showToast(err?.message || '差异预览失败');
+  } finally {
+    state.previewingDeltas = false;
+    render();
+  }
+}
+
+async function runDeltaMerge() {
+  if (!state.selectedDestDir) {
+    showToast('请先选中一个随身包目录');
+    return;
+  }
+  state.mergingDeltas = true;
+  state.deltaMergeResult = null;
+  render();
+  try {
+    const res = await callAppTool('pocket_ui_merge_deltas', {
+      destDir: state.selectedDestDir,
+      ...(state.verifyPassphraseInput ? { passphrase: state.verifyPassphraseInput } : {}),
+      gitPush: state.autoGitPushOnMerge,
+      keepMerged: 10,
+    });
+    if (res && res.ok === false) {
+      state.deltaMergeResult = res;
+      showToast(res.message || '合并归巢未完成');
+      return;
+    }
+    state.deltaMergeResult = res;
+    state.deltaPreview = null;
+    if (res?.status) {
+      applyStatus(res.status);
+    } else {
+      await refreshStatus(state.selectedDestDir);
+    }
+    const s = res?.summary || {};
+    showToast(`已合龙归巢：新增 ${s.totalAdd || 0}、更新 ${s.totalUpdate || 0}、归档 ${(res?.archivedFiles || []).length} 份`);
+  } catch (err) {
+    state.deltaMergeResult = { ok: false, message: err?.message || '合并归巢失败' };
+    showToast(err?.message || '合并归巢失败');
+  } finally {
+    state.mergingDeltas = false;
+    render();
+  }
+}
+
+async function runCleanMergedDeltas() {
+  if (!state.selectedDestDir) return;
+  state.cleaningMerged = true;
+  render();
+  try {
+    const res = await callAppTool('pocket_ui_clean_merged_deltas', {
+      destDir: state.selectedDestDir,
+      keep: 0,
+    });
+    if (res?.status) {
+      applyStatus(res.status);
+    } else {
+      await refreshStatus(state.selectedDestDir);
+    }
+    showToast(`已清空 ${(res?.removedFiles || []).length} 份历史归档（释放 ${formatBytes(res?.removedBytes || 0)}）`);
+  } catch (err) {
+    showToast(err?.message || '清理历史归档失败');
+  } finally {
+    state.cleaningMerged = false;
     render();
   }
 }
@@ -372,7 +481,7 @@ function renderBanners(st) {
     banners.push(`
       <div class="banner banner-info">
         <div><strong>📦 发现 ${deltas.length} 份借机带回增量包</strong>（最新：${escapeHtml(deltas[0].fileName)}，${formatBytes(deltas[0].bytes)}）</div>
-        <button class="btn btn-sm" data-action="goto-verify">查看增量清单</button>
+        <button class="btn btn-sm" data-action="goto-verify">预览并一键合并</button>
       </div>
     `);
   }
@@ -607,6 +716,90 @@ function renderVerifyTab(st) {
   const pocket = st.selectedPocket;
   const v = state.verifyResult;
   const deltas = pocket?.guestDeltas || [];
+  const mergedDeltas = pocket?.mergedDeltas || [];
+  const mergedBytes = pocket?.mergedDeltasBytes || 0;
+  const dp = state.deltaPreview;
+  const dm = state.deltaMergeResult;
+  const busyDelta = state.previewingDeltas || state.mergingDeltas;
+
+  const previewSection = (() => {
+    if (!dp) return '';
+    if (dp.ok === false) {
+      return `<div class="banner banner-danger" style="margin-top:8px;"><div>❌ 预览失败：${escapeHtml(dp.message || '未知错误')}</div></div>`;
+    }
+    if (dp.empty) {
+      return `<div class="muted-text" style="margin-top:8px;">当前没有待合并的借机增量包。</div>`;
+    }
+    const s = dp.summary || {};
+    const items = dp.previewItems || [];
+    const noWrites = (s.totalAdd || 0) === 0 && (s.totalUpdate || 0) === 0;
+    return `
+      <div style="margin-top:10px;">
+        <div class="kv-grid">
+          <div class="kv-box"><div class="kv-label">新增记忆/事件</div><div class="kv-val">${(s.memoryRecordsAdd || 0) + (s.memoryEventsAdd || 0)} 条</div></div>
+          <div class="kv-box"><div class="kv-label">项目/偏好</div><div class="kv-val">+${(s.projectsAdd || 0) + (s.preferencesAdd || 0)} · ~${(s.projectsUpdate || 0) + (s.preferencesUpdate || 0)}</div></div>
+          <div class="kv-box"><div class="kv-label">主题页/随笔</div><div class="kv-val">+${(s.topicsAdd || 0) + (s.scratchpadAdd || 0)} · ~${(s.topicsUpdate || 0) + (s.scratchpadUpdate || 0)}</div></div>
+          <div class="kv-box"><div class="kv-label">幂等跳过重复</div><div class="kv-val">${s.totalSkip || 0} 项${s.conflictsKeptLocal ? `（冲突保留 ${s.conflictsKeptLocal}）` : ''}</div></div>
+        </div>
+        ${
+          noWrites
+            ? '<div class="banner banner-info" style="margin-top:8px;"><div>增量包内条目已全部存在于主力机（无新内容需写入），点击「一键合并归巢」将直接归档该增量包。</div></div>'
+            : ''
+        }
+        ${
+          items.length > 0
+            ? `<div class="delta-list">
+                ${items
+                  .map((it) => {
+                    const cls =
+                      it.action === 'add'
+                        ? 'badge-ok'
+                        : it.action === 'update'
+                          ? 'badge-accent'
+                          : 'badge-warn';
+                    const txt =
+                      it.action === 'add' ? '新增' : it.action === 'update' ? '更新' : '保留';
+                    return `
+                      <div class="delta-item">
+                        <span class="badge ${cls}">${txt}</span>
+                        <div class="delta-item-body">
+                          <div>${escapeHtml(it.label)}</div>
+                          ${it.detail ? `<div class="muted-text">${escapeHtml(it.detail)}</div>` : ''}
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join('')}
+                ${dp.truncatedCount > 0 ? `<div class="muted-text" style="padding:4px 0;">另有 ${dp.truncatedCount} 项未展开...</div>` : ''}
+              </div>`
+            : ''
+        }
+      </div>
+    `;
+  })();
+
+  const mergeResultSection = (() => {
+    if (!dm) return '';
+    if (dm.ok === false) {
+      return `<div class="banner banner-danger" style="margin-top:8px;"><div>❌ 合并未完成：${escapeHtml(dm.message || '未知错误')}</div></div>`;
+    }
+    const s = dm.summary || {};
+    const prunedCount = dm.prunedMerged?.removedFiles?.length || 0;
+    const backupCount = dm.backupsCreated?.length || 0;
+    const gitMsg = dm.gitSync?.message ? `Git 同步：${dm.gitSync.message}` : '';
+    return `
+      <div class="banner banner-ok" style="margin-top:10px;flex-direction:column;align-items:stretch;">
+        <div>
+          <strong>✅ 已完成借机增量合并归巢</strong>：新增 ${s.totalAdd || 0} 项、更新 ${s.totalUpdate || 0} 项、跳过重复 ${s.totalSkip || 0} 项；已归档 ${(dm.archivedFiles || []).length} 份${prunedCount > 0 ? `，自动轮转清理 ${prunedCount} 份旧归档` : ''}${backupCount > 0 ? `，覆盖前留存 ${backupCount} 份 .pre-merge.bak` : ''}。
+        </div>
+        ${gitMsg ? `<div class="muted-text" style="margin-top:4px;color:inherit;">${escapeHtml(gitMsg)}</div>` : ''}
+        ${(dm.warnings || []).length > 0 ? `<div style="margin-top:4px;color:var(--warn);">⚠️ ${escapeHtml(dm.warnings.join('；'))}</div>` : ''}
+        <div class="action-bar" style="margin-top:6px;">
+          <button class="btn btn-sm" data-action="goto-sync">顺手刷新 U 盘快照</button>
+        </div>
+      </div>
+    `;
+  })();
 
   return `
     <div class="card">
@@ -616,7 +809,7 @@ function renderVerifyTab(st) {
       </div>
       <div class="muted-text" style="margin-bottom:8px;">解密验证主口令与所有快照文件的 SHA-256 完整性，只读检查、不修改任何文件。</div>
       <div class="input-row" style="margin-bottom:8px;">
-        <input id="verify-pass-input" class="input" type="password" placeholder="${st.hasSavedPassphrase || st.hasSessionPassphrase ? '留空将直接复用已记住的主口令，或在此输入新口令测试' : '输入主口令进行只读验包'}" value="${escapeHtml(state.verifyPassphraseInput)}" />
+        <input id="verify-pass-input" class="input" type="password" placeholder="${st.hasSavedPassphrase || st.hasSessionPassphrase ? '留空将直接复用已记住的主口令，或在此输入新口令测试' : '输入主口令进行只读验包 / 解密增量'}" value="${escapeHtml(state.verifyPassphraseInput)}" />
         <button class="btn btn-primary" data-action="verify" ${state.verifying || !pocket?.hasVault ? 'disabled' : ''}>${state.verifying ? '校验中...' : '开始验包'}</button>
       </div>
       ${
@@ -642,13 +835,13 @@ function renderVerifyTab(st) {
     </div>
     <div class="card">
       <div class="card-head">
-        <h3 class="card-title">借机带回增量包 (guest-delta)</h3>
-        <span class="badge ${deltas.length > 0 ? 'badge-accent' : ''}">${deltas.length} 份</span>
+        <h3 class="card-title">借机增量合并归巢 (guest-delta)</h3>
+        <span class="badge ${deltas.length > 0 ? 'badge-accent' : ''}">${deltas.length} 份待合并</span>
       </div>
       ${
         deltas.length === 0
-          ? '<div class="muted-text">当前 U 盘中没有待处理的借机增量包。</div>'
-          : deltas
+          ? '<div class="muted-text">当前 U 盘中没有待合并的借机增量包。</div>'
+          : `${deltas
               .map((d) => {
                 const rep = v?.deltaReports?.find((r) => r.fileName === d.fileName);
                 return `
@@ -660,16 +853,35 @@ function renderVerifyTab(st) {
                     ${
                       rep
                         ? rep.ok
-                          ? `<div class="muted-text">来自主机：${escapeHtml(rep.fromGuestHost || '未知')} · 共 ${rep.entryCount} 个文件（V2 将支持一键合并）</div>
-                             <div class="mono muted-text" style="margin-top:4px;">${rep.previewPaths.slice(0, 8).map(escapeHtml).join('<br/>')}${rep.entryCount > 8 ? '<br/>...' : ''}</div>`
+                          ? `<div class="muted-text">来自主机：${escapeHtml(rep.fromGuestHost || '未知')} · 共 ${rep.entryCount} 个文件</div>`
                           : `<div style="color:var(--danger);font-size:12px;">解密失败：${escapeHtml(rep.error)}</div>`
-                        : '<div class="muted-text">点击上方「开始验包」后即可解密预览包内新增的记忆与随笔文件。</div>'
+                        : '<div class="muted-text">支持先只读预览差异，或直接一键去重合并回主力机。</div>'
                     }
                   </div>
                 `;
               })
-              .join('')
+              .join('')}
+             <label class="check-row"><input id="chk-merge-git-push" type="checkbox" ${state.autoGitPushOnMerge ? 'checked' : ''} /><span>合并后自动 git push 同步 ~/.agy-memory 远端记忆仓（失败不回滚本地数据）</span></label>
+             <div class="action-bar">
+               <button class="btn" data-action="preview-deltas" ${busyDelta ? 'disabled' : ''}>${state.previewingDeltas ? '正在解析差异...' : '预览差异（只读）'}</button>
+               <button class="btn btn-primary" data-action="merge-deltas" ${busyDelta || st.guestLock?.locked ? 'disabled' : ''}>${state.mergingDeltas ? '正在合并归巢...' : '一键合并归巢（归档保留最近 10 份）'}</button>
+             </div>`
       }
+      ${previewSection}
+      ${mergeResultSection}
+      <div class="kv-box" style="margin-top:10px;">
+        <div class="card-head" style="margin-bottom:2px;">
+          <span class="kv-label">历史已合并归档 (vault/merged/ · 自动轮转保留最近 10 份)</span>
+          <span class="muted-text">${mergedDeltas.length} 份 · ${formatBytes(mergedBytes)}</span>
+        </div>
+        ${
+          mergedDeltas.length > 0
+            ? `<div class="action-bar" style="margin-top:6px;">
+                 <button class="btn btn-sm btn-danger" data-action="clean-merged-deltas" ${state.cleaningMerged ? 'disabled' : ''}>${state.cleaningMerged ? '清理中...' : '清空历史归档'}</button>
+               </div>`
+            : '<div class="muted-text">暂无历史归档堆积。</div>'
+        }
+      </div>
     </div>
   `;
 }
@@ -731,6 +943,7 @@ function bindEvents() {
     if (t.id === 'chk-remember-pass') state.rememberPassphrase = t.checked;
     if (t.id === 'chk-with-runtime') state.withRuntime = t.checked;
     if (t.id === 'chk-use-gh') state.useGhToken = t.checked;
+    if (t.id === 'chk-merge-git-push') state.autoGitPushOnMerge = t.checked;
   });
 
   root.addEventListener('click', (ev) => {
@@ -742,11 +955,13 @@ function bindEvents() {
       state.activeTab = btn.dataset.tab;
       render();
     } else if (action === 'refresh') {
-      refreshStatus();
+      refreshStatus(undefined, true);
     } else if (action === 'select-drive') {
       state.selectedDestDir = btn.dataset.dir || '';
       state.syncResult = null;
       state.verifyResult = null;
+      state.deltaPreview = null;
+      state.deltaMergeResult = null;
       state.passphraseMismatch = false;
       state.permissionError = null;
       refreshStatus(state.selectedDestDir);
@@ -782,8 +997,17 @@ function bindEvents() {
     } else if (action === 'goto-verify') {
       state.activeTab = 'verify';
       render();
+    } else if (action === 'goto-sync') {
+      state.activeTab = 'sync';
+      render();
     } else if (action === 'verify') {
       runVerify();
+    } else if (action === 'preview-deltas') {
+      runDeltaPreview();
+    } else if (action === 'merge-deltas') {
+      runDeltaMerge();
+    } else if (action === 'clean-merged-deltas') {
+      runCleanMergedDeltas();
     } else if (action === 'save-manifest') {
       saveManifestToggles();
     }
@@ -826,6 +1050,9 @@ async function bootstrap() {
     state.loading = false;
     state.syncing = false;
     state.verifying = false;
+    state.previewingDeltas = false;
+    state.mergingDeltas = false;
+    state.cleaningMerged = false;
     showToast(reason ? `已取消：${reason}` : '操作已取消');
     render();
   };
@@ -843,7 +1070,7 @@ async function bootstrap() {
         if (!state.hydrated && !state.status) {
           refreshStatus();
         }
-      }, 40);
+      }, 600);
     }
   } catch (err) {
     state.loading = false;

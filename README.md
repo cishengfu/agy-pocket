@@ -3,7 +3,7 @@
   <h1>随身哈基米 · AGY Pocket</h1>
   <p>零第三方依赖、安全加密的 <strong>Google Antigravity</strong> U 盘随身转生与借机清痕还原套件</p>
   <p>
-    <img src="https://img.shields.io/badge/version-v0.2.0-blue?style=flat-square" alt="version" />
+    <img src="https://img.shields.io/badge/version-v0.3.0-blue?style=flat-square" alt="version" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="license" />
     <img src="https://img.shields.io/badge/crypto-AES--256--GCM-orange?style=flat-square" alt="crypto" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="node" />
@@ -36,9 +36,9 @@
 
 5. **可视化侧边栏控制中心（MCP App，零运行时依赖）**：
    - 在 Antigravity 左侧全局栏与右侧分屏 `+` 菜单提供「随身哈基米 · U盘控制」面板；
-   - **插盘自动侦测与无盘提醒**：自动发现可移动 U 盘与已有 `AGY-Pocket` 移动硬盘（支持手动路径兜底），未插盘时醒目提示；
+   - **插盘自动侦测与无盘提醒**：自动发现可移动 U 盘与已有 `AGY-Pocket` 移动硬盘（支持手动路径兜底），未插盘时醒目提示；异步磁盘与 `gh` 探测配合短缓存与并发去重，切回面板瞬秒响应；
    - **差异体检 + Windows DPAPI 安全记口令 + 一键更新**：自动对比本机记忆/插件/随笔最新修改时间提示待同步资产；支持本机 Windows `CurrentUser` DPAPI 加密记住主口令（绝不落盘明文、绝不进命令行）；刷新前试解旧保险箱防错顶，同步后支持一键打开目录与安全弹出 U 盘；
-   - **出门前只读验包 & 清单开关 & 借机增量预览**：可视化勾选资产清单；出门前一键校验口令与全量 SHA-256 完整性，并自动扫描预览借机带回的 `guest-delta-*.agyp.enc`。
+   - **出门前只读验包 & 借机增量一键合并归巢 & 历史归档轮转清理**：可视化勾选资产清单；出门前一键校验口令与全量 SHA-256 完整性；回到主力机后可只读预览 `guest-delta-*.agyp.enc` 差异并一键合并归巢（覆盖记忆/项目/偏好/主题页/灵感随笔前自动留 `.pre-merge.bak`，可选自动 `git push` 记忆仓）；已合并增量自动移入 `vault/merged/` 轮转保留最近 10 份，并支持一键清空历史归档。
 
 ## 快速开始
 
@@ -54,6 +54,11 @@ node scripts/cli.mjs init
 
 # 4. 打包到 U 盘（含便携 node.exe + rclone.exe，并从已登录 gh 内存提取令牌，重复执行增量快刷）
 node scripts/cli.mjs pack --dest E:\AGY-Pocket --with-runtime --use-gh-token
+
+# 5. 借机归来：只读预览并一键合并归巢 / 清理历史归档
+node scripts/cli.mjs merge --pocket E:\AGY-Pocket --dry-run
+node scripts/cli.mjs merge --pocket E:\AGY-Pocket --git-push
+node scripts/cli.mjs clean-merged --pocket E:\AGY-Pocket --keep 0
 ```
 
 ## 目录与入口

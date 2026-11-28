@@ -305,3 +305,25 @@ button, input, select { font: inherit; color: inherit; }
 }
 
 .hidden { display: none !important; }
+
+.delta-list {
+  margin-top: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--bd-2);
+  border-radius: 8px;
+  background: var(--bg-1);
+  padding: 6px 8px;
+}
+
+.delta-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--bd-2);
+  font-size: 12px;
+}
+
+.delta-item:last-child { border-bottom: none; }
+.delta-item-body { flex: 1 1 auto; min-width: 0; word-break: break-word; }
