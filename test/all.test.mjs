@@ -11,11 +11,30 @@ import {
   packEntriesToBuffer,
   unpackBufferToEntries,
 } from '../lib/bundle.mjs';
-import { discoverLocalProfile, packPocket } from '../lib/collector.mjs';
-import { decryptBuffer, decryptJson, encryptBuffer, encryptJson } from '../lib/crypto-vault.mjs';
+import { discoverLocalProfile, packPocket, scanNoPlaintextSecrets } from '../lib/collector.mjs';
+import {
+  decryptBuffer,
+  decryptBufferWithRawKey,
+  decryptJson,
+  encryptBuffer,
+  encryptBufferWithRawKey,
+  encryptJson,
+} from '../lib/crypto-vault.mjs';
 import { checkDirWritable, ejectRemovableDrive, inspectPocketDir, openFolderInExplorer } from '../lib/drives.mjs';
-import { applyDeltaMerge, planDeltaMerge, pruneMergedDeltas } from '../lib/delta-merge.mjs';
-import { getActiveSessionPath, getGuestLockPath, restoreHostAndClean } from '../lib/guest-guard.mjs';
+import {
+  applyDeltaMerge,
+  parseNonNegativeIntStrict,
+  planDeltaMerge,
+  pruneMergedDeltas,
+} from '../lib/delta-merge.mjs';
+import {
+  getActiveSessionPath,
+  getGuestLockPath,
+  recordGuestStagingDir,
+  restoreHostAndClean,
+  snapshotHostBeforeGuest,
+  STAGING_OWNER_FILE,
+} from '../lib/guest-guard.mjs';
 import {
   clearSavedPassphrase,
   getKeychainPath,
@@ -23,8 +42,9 @@ import {
   loadPassphraseDpapi,
   savePassphraseDpapi,
 } from '../lib/keychain.mjs';
-import { createDefaultManifest, readManifest, writeManifest } from '../lib/manifest.mjs';
+import { createDefaultManifest, normalizeManifest, readManifest, writeManifest } from '../lib/manifest.mjs';
 import {
+  buildNtfsFixCommand,
   buildPanelStatus,
   buildPanelStatusAsync,
   cleanMergedDeltasFromPanel,
@@ -36,8 +56,18 @@ import {
   syncPocketFromPanel,
   verifyPocketVault,
 } from '../lib/panel-service.mjs';
-import { resolveMcpConfig, resolveTemplatedPath, templatizeMcpConfig, templatizePath } from '../lib/paths.mjs';
-import { descendPocket, resolveGitBinary } from '../lib/rebirth.mjs';
+import {
+  resolveMcpConfig,
+  resolveTemplatedPath,
+  sanitizeGitRemoteUrl,
+  templatizeMcpConfig,
+  templatizePath,
+} from '../lib/paths.mjs';
+import {
+  descendPocket,
+  replaceDirWithBackup,
+  resolveGitBinary,
+} from '../lib/rebirth.mjs';
 import { installPlugin } from '../scripts/install.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -572,7 +602,7 @@ test('端到端永久换机模式仿真: 全量恢复记忆、插件、rclone.co
       source: 'auto',
       env: newEnv,
       gitRunner: (args) => {
-        const headerArg = args.find((a) => a.startsWith('http.extraHeader='));
+        const headerArg = args.find((a) => /^http\.https:\/\/github\.com\/\.extraHeader=/i.test(a));
         gitHeaderSeen = headerArg || '';
         const targetDir = args[args.length - 1];
         fs.mkdirSync(targetDir, { recursive: true });
@@ -1207,7 +1237,11 @@ test('delta-merge: 核心去重合并、墓碑事件、防杂文件、.pre-merge
     assert.equal(mergeRes.gitSync.attempted, true);
     assert.equal(mergeRes.gitSync.ok, false);
     assert.equal(mergeRes.warnings.some((w) => w.includes('network timeout')), true);
-    assert.equal(gitCalls.includes('add -A'), true);
+    const addCall = gitCalls.find((c) => c.startsWith('add -- '));
+    assert.equal(Boolean(addCall), true);
+    assert.equal(addCall.includes(':(literal)projects.md'), true);
+    assert.equal(addCall.includes('.pre-merge.bak'), false);
+    assert.equal(gitCalls.includes('add -A'), false);
 
     // 3. 验证主力机落盘内容：device.json/state.json 完好，新增记忆/墓碑精确，无重复
     assert.equal(fs.readFileSync(path.join(memDir, 'device.json'), 'utf8'), origDeviceJson);
@@ -1462,6 +1496,1266 @@ test('panel-service: buildPanelStatusAsync 并发去重、短缓存命中与强�
     assert.equal(psCalls, 3);
   } finally {
     invalidatePanelCache({ includeGh: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('安全审计回归 #1 #2 #4 #5: 宿主原备加密清理、错误口令拦截、中断幂等重试、换账户拦截', () => {
+  const dir = makeTempDir('agyp-audit-guest-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb-pocket');
+    const passphrase = 'CorrectGuestPass#2026';
+
+    packPocket({
+      manifest: mainHost.manifest,
+      secrets: { githubToken: 'ghp_FAKE_TOKEN_FOR_AUDIT_1' },
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+
+    const guestRoot = path.join(dir, 'guest-pc');
+    const guestHome = path.join(guestRoot, 'home');
+    fs.mkdirSync(path.join(guestHome, '.agy-memory', 'memories'), { recursive: true });
+    fs.writeFileSync(
+      path.join(guestHome, '.agy-memory', 'memories', 'host-secret.jsonl'),
+      '{"id":"host-private-1","summary":"friend secret"}\n',
+      'utf8'
+    );
+    const guestEnvA = {
+      homeDir: guestHome,
+      localAppData: path.join(guestRoot, 'local'),
+      appData: path.join(guestRoot, 'roaming'),
+      nodeExe: process.execPath,
+      hostName: 'SHARED-PC',
+      userName: 'friendA',
+      platform: 'win32',
+    };
+
+    descendPocket({
+      pocketDir,
+      passphrase,
+      mode: 'guest',
+      source: 'offline',
+      env: guestEnvA,
+    });
+
+    // #1：U 盘上的宿主备份必须是加密的，不能包含明文 friend secret
+    const hostBackupDir = path.join(pocketDir, 'host-backup');
+    const hostBackupFiles = fs.readdirSync(hostBackupDir).filter((f) => f.startsWith('host-'));
+    assert.equal(hostBackupFiles.length, 1);
+    assert.equal(hostBackupFiles[0].endsWith('.agyp.enc'), true);
+    const encHostBuf = fs.readFileSync(path.join(hostBackupDir, hostBackupFiles[0]));
+    assert.equal(encHostBuf.includes(Buffer.from('friend secret', 'utf8')), false);
+
+    // #2：同机换账户 B 清痕必须被拒绝
+    const guestEnvB = {
+      ...guestEnvA,
+      homeDir: path.join(guestRoot, 'home-b'),
+      userName: 'friendB',
+    };
+    assert.throws(
+      () => restoreHostAndClean({ pocketDir, passphrase, env: guestEnvB }),
+      /系统账户不匹配/
+    );
+
+    // 借机期间写入一条个人记忆
+    fs.writeFileSync(
+      path.join(guestHome, '.agy-memory', 'memories', 'guest-new.jsonl'),
+      JSON.stringify({ id: 'mem-audit-new', summary: '借机新产出', createdAt: '2026-11-29T10:00:00Z' }) + '\n',
+      'utf8'
+    );
+
+    // #5：清痕输入错误口令必须报错并拒绝删除工作副本
+    assert.throws(
+      () => restoreHostAndClean({ pocketDir, passphrase: 'WRONG-PASSWORD', env: guestEnvA }),
+      /口令错误|解密失败/
+    );
+    assert.equal(fs.existsSync(path.join(guestHome, '.agy-memory', 'memories', 'guest-new.jsonl')), true);
+
+    // #4：模拟首次清痕在 deltaStage 持久化后中断（提前已恢复部分现场但会话记录还在），重试不应把宿主记忆打包进新的增量
+    const sessionFile = getActiveSessionPath(pocketDir);
+    const preSess = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+    preSess.deltaStage = 'skipped';
+    fs.writeFileSync(sessionFile, JSON.stringify(preSess, null, 2), 'utf8');
+    fs.writeFileSync(
+      path.join(guestHome, '.agy-memory', 'memories', 'host-secret.jsonl'),
+      '{"id":"host-private-1","summary":"friend secret"}\n',
+      'utf8'
+    );
+    const retryRes = restoreHostAndClean({ pocketDir, passphrase, env: guestEnvA });
+    assert.equal(retryRes.ok, true);
+    assert.equal(retryRes.deltaSavedPath, '');
+    assert.equal(retryRes.warnings.some((w) => w.includes('中断恢复')), true);
+    // 清痕成功后宿主原备已清理，且无明文临时目录残留
+    assert.equal(fs.existsSync(path.join(hostBackupDir, hostBackupFiles[0])), false);
+    assert.equal(
+      fs.existsSync(path.join(guestHome, '.agy-memory', 'memories', 'host-secret.jsonl')),
+      true
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('安全审计回归 #1(无口令还原): 借机跳过保存增量直接回车不输口令仍可加密还原宿主', () => {
+  const dir = makeTempDir('agyp-audit-nokey-clean-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb-pocket');
+    const passphrase = 'MainPass#2026';
+
+    packPocket({
+      manifest: mainHost.manifest,
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+
+    const guestHome = path.join(dir, 'guest-home');
+    fs.mkdirSync(path.join(guestHome, '.gemini', 'config'), { recursive: true });
+    fs.writeFileSync(path.join(guestHome, '.gemini', 'config', 'config.json'), '{"friend":true}\n', 'utf8');
+    const guestEnv = {
+      homeDir: guestHome,
+      localAppData: path.join(dir, 'guest-local'),
+      appData: path.join(dir, 'guest-roaming'),
+      nodeExe: process.execPath,
+      hostName: 'FRIEND-PC',
+      userName: 'friend',
+      platform: 'win32',
+    };
+
+    descendPocket({ pocketDir, passphrase, mode: 'guest', source: 'offline', env: guestEnv });
+    const cleanRes = restoreHostAndClean({ pocketDir, env: guestEnv });
+    assert.equal(cleanRes.ok, true);
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(guestHome, '.gemini', 'config', 'config.json'), 'utf8')).friend,
+      true
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('安全审计回归 #3 #6 #7 #8 #9 #14: 并发独占锁、符号链接拦截、extraDataDirs=.、关闭采集开关、借机汉化拒绝与非GitHub不发PAT', () => {
+  const dir = makeTempDir('agyp-audit-guards-');
+  try {
+    // #7：extraDataDirs 包含 "." 必须被拒绝
+    assert.throws(
+      () => normalizeManifest({ capture: { extraDataDirs: [{ id: 'bad', dirName: '.' }] } }),
+      /非法相对名称/
+    );
+
+    // #18：非法 KDF 参数在 decryptJson 阶段被拦截
+    const enc = encryptJson({ hello: 1 }, 'Pass#123');
+    assert.throws(() => decryptJson({ ...enc, kdf: 'none' }, 'Pass#123'), /不支持的保险箱/);
+    assert.throws(
+      () => decryptJson({ ...enc, kdfParams: { N: 16384, r: 8, p: 0 } }, 'Pass#123'),
+      /KDF 参数无效/
+    );
+    assert.throws(
+      () => decryptBufferWithRawKey(encryptBufferWithRawKey(Buffer.from('ok'), Buffer.alloc(32, 1)), Buffer.alloc(32, 2)),
+      /密钥不匹配/
+    );
+
+    // #3：独占建锁重复调用报错但不破坏既有锁
+    const lockEnv = {
+      homeDir: path.join(dir, 'lock-home'),
+      localAppData: path.join(dir, 'lock-local'),
+      appData: path.join(dir, 'lock-roaming'),
+      hostName: 'LOCK-PC',
+      userName: 'tester',
+      platform: 'win32',
+    };
+    fs.mkdirSync(lockEnv.homeDir, { recursive: true });
+    const pocketA = path.join(dir, 'pocket-a');
+    snapshotHostBeforeGuest({ pocketDir: pocketA, env: lockEnv });
+    assert.throws(() => snapshotHostBeforeGuest({ pocketDir: pocketA, env: lockEnv }), /锁定状态/);
+
+    // #6：符号链接拦截（若系统支持创建目录/文件 symlink 则实测）
+    const symHome = path.join(dir, 'sym-home');
+    const symCfgDir = path.join(symHome, '.gemini', 'config');
+    fs.mkdirSync(symCfgDir, { recursive: true });
+    const outsideTarget = path.join(dir, 'outside-shared.json');
+    fs.writeFileSync(outsideTarget, '{"shared":true}', 'utf8');
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(outsideTarget, path.join(symCfgDir, 'config.json'), 'file');
+      symlinkCreated = true;
+    } catch {
+      // 无管理员/开发者模式权限时跳过符号链接系统调用，不误判失败
+    }
+    if (symlinkCreated) {
+      assert.throws(
+        () =>
+          snapshotHostBeforeGuest({
+            pocketDir: path.join(dir, 'pocket-sym'),
+            env: { ...lockEnv, homeDir: symHome },
+          }),
+        /符号链接/
+      );
+    }
+
+    // #8 #9 #14：关闭记忆与插件采集时不删目标、借机拒绝 includeLocalization、非 GitHub 远端不发 PAT
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const minimalManifest = createDefaultManifest();
+    minimalManifest.capture.memoryData = false;
+    minimalManifest.capture.plugins = false;
+    minimalManifest.repos.memoryData.repo = 'https://git.corp.example.com/team/mem.git';
+
+    const pocketMin = path.join(dir, 'pocket-min');
+    packPocket({
+      manifest: minimalManifest,
+      secrets: { githubToken: 'ghp_ONLY_FOR_GITHUB_12345' },
+      passphrase: 'Pass#Min',
+      destDir: pocketMin,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+
+    // #9：借机开启 includeLocalization 直接拒绝
+    assert.throws(
+      () =>
+        descendPocket({
+          pocketDir: pocketMin,
+          passphrase: 'Pass#Min',
+          mode: 'guest',
+          includeLocalization: true,
+          env: { ...lockEnv, homeDir: path.join(dir, 'guest-loc-home') },
+        }),
+      /借机模式不支持写入或覆盖宿主汉化/
+    );
+
+    // #8：永久换机关闭 memoryData & plugins 时保留目标原有目录
+    const targetHome = path.join(dir, 'perm-keep-home');
+    fs.mkdirSync(path.join(targetHome, '.agy-memory'), { recursive: true });
+    fs.writeFileSync(path.join(targetHome, '.agy-memory', 'keep.txt'), 'KEEP_ME', 'utf8');
+    fs.mkdirSync(path.join(targetHome, '.gemini', 'config', 'plugins', 'existing-plugin'), {
+      recursive: true,
+    });
+    const permRes = descendPocket({
+      pocketDir: pocketMin,
+      passphrase: 'Pass#Min',
+      mode: 'permanent',
+      source: 'offline',
+      skipScheduledTask: true,
+      env: { ...lockEnv, homeDir: targetHome },
+    });
+    assert.equal(fs.readFileSync(path.join(targetHome, '.agy-memory', 'keep.txt'), 'utf8'), 'KEEP_ME');
+    assert.equal(
+      fs.existsSync(path.join(targetHome, '.gemini', 'config', 'plugins', 'existing-plugin')),
+      true
+    );
+    assert.equal(permRes.warnings.length >= 2, true);
+
+    // #14：非 GitHub HTTPS 远端在线拉取绝不带入 Authorization header
+    const nonGhManifest = createDefaultManifest();
+    nonGhManifest.repos.memoryData.repo = 'https://git.corp.example.com/team/mem.git';
+    const pocketCorp = path.join(dir, 'pocket-corp');
+    packPocket({
+      manifest: nonGhManifest,
+      secrets: { githubToken: 'ghp_DO_NOT_LEAK_TO_CORP' },
+      passphrase: 'Pass#Corp',
+      destDir: pocketCorp,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+    let seenAuthHeader = false;
+    descendPocket({
+      pocketDir: pocketCorp,
+      passphrase: 'Pass#Corp',
+      mode: 'permanent',
+      source: 'online',
+      skipScheduledTask: true,
+      env: { ...lockEnv, homeDir: path.join(dir, 'corp-home') },
+      gitRunner: (args) => {
+        if (args.some((a) => /Authorization:\s*Basic/i.test(a))) {
+          seenAuthHeader = true;
+        }
+        const target = args[args.length - 1];
+        fs.mkdirSync(target, { recursive: true });
+        return { ok: true };
+      },
+    });
+    assert.equal(seenAuthHeader, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('安全审计回归 #10 #11 #12 #13 #21 #23: 代次绑定、损坏保险箱拦截、零明文扫描盲区、URL脱敏、验包降级与PowerShell命令', () => {
+  const dir = makeTempDir('agyp-audit-panel-');
+  try {
+    // #13：Git URL 脱敏
+    assert.equal(
+      sanitizeGitRemoteUrl('https://user:ghp_SECRET_PAT@github.com/org/repo.git'),
+      'https://github.com/org/repo.git'
+    );
+
+    // #23：PowerShell 修复命令防止 %USERNAME% 在 CMD 下展开
+    const cmd = buildNtfsFixCommand("E:\\Test\\%USERNAME%'s Pocket");
+    assert.equal(cmd.startsWith('& icacls.exe '), true);
+    assert.equal(cmd.includes("''s Pocket"), true);
+
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb-pocket');
+    const passphrase = 'PanelAudit#2026';
+
+    packPocket({
+      manifest: mainHost.manifest,
+      secrets: {
+        githubToken: 'ghp_AUDIT_TOKEN_987654321',
+        rcloneConf: '[gdrive]\ntype = drive\ntoken = {"access_token":"ya29.AUDIT_ACCESS_1234","refresh_token":"1//AUDIT_REFRESH_5678"}\n',
+      },
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+
+    // #12：零明文扫描应检出滞留在 vault/rclone.conf 或根目录 .log 的令牌及 rclone access_token
+    const leakedLog = path.join(pocketDir, 'debug.log');
+    fs.writeFileSync(leakedLog, 'leak ya29.AUDIT_ACCESS_1234', 'utf8');
+    assert.throws(
+      () => scanNoPlaintextSecrets(pocketDir, ['ya29.AUDIT_ACCESS_1234']),
+      /明文敏感凭证泄露于 debug\.log/
+    );
+    fs.rmSync(leakedLog, { force: true });
+
+    const leakedVaultConf = path.join(pocketDir, 'vault', 'rclone.conf');
+    fs.writeFileSync(leakedVaultConf, 'ghp_AUDIT_TOKEN_987654321', 'utf8');
+    assert.throws(
+      () => scanNoPlaintextSecrets(pocketDir, ['ghp_AUDIT_TOKEN_987654321']),
+      /明文敏感凭证泄露于 vault\/rclone\.conf/
+    );
+    fs.rmSync(leakedVaultConf, { force: true });
+
+    // #21：含坏增量包时 verifyPocketVault 应返回 ok:false, vaultOk:true, failedDeltaCount:1
+    fs.writeFileSync(
+      path.join(pocketDir, 'vault', 'guest-delta-20261129-bad.agyp.enc'),
+      Buffer.from('CORRUPT'),
+    );
+    const verifyPartial = verifyPocketVault({ pocketDir, passphrase, env: mainHost.env });
+    assert.equal(verifyPartial.vaultOk, true);
+    assert.equal(verifyPartial.failedDeltaCount, 1);
+    assert.equal(verifyPartial.ok, false);
+    fs.rmSync(path.join(pocketDir, 'vault', 'guest-delta-20261129-bad.agyp.enc'), { force: true });
+
+    // #10：新旧代次混装（换用另一份完整快照替换 snapshot.agyp.enc）应被验包与降临拦截
+    const otherPocket = path.join(dir, 'other-pocket');
+    packPocket({
+      manifest: mainHost.manifest,
+      passphrase,
+      destDir: otherPocket,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+    const origSnap = fs.readFileSync(path.join(pocketDir, 'vault', 'snapshot.agyp.enc'));
+    fs.copyFileSync(
+      path.join(otherPocket, 'vault', 'snapshot.agyp.enc'),
+      path.join(pocketDir, 'vault', 'snapshot.agyp.enc')
+    );
+    assert.throws(
+      () => verifyPocketVault({ pocketDir, passphrase, env: mainHost.env }),
+      /不属于同一打包代次|代次不一致/
+    );
+    fs.writeFileSync(path.join(pocketDir, 'vault', 'snapshot.agyp.enc'), origSnap);
+
+    // #11：vault.enc.json 损坏时，未确认覆盖前必须返回 VAULT_CORRUPTED
+    fs.writeFileSync(path.join(pocketDir, 'vault', 'vault.enc.json'), '{truncated', 'utf8');
+    const corruptSync = syncPocketFromPanel({
+      destDir: pocketDir,
+      passphrase: 'NewPass#999',
+      env: mainHost.env,
+      useGhToken: false,
+      withRuntime: false,
+      sourceRoot: REPO_ROOT,
+    });
+    assert.equal(corruptSync.ok, false);
+    assert.equal(corruptSync.code, 'VAULT_CORRUPTED');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('安全审计回归 #17 #19 #20: keep参数严格校验、Windows大小写主题归并、JSONL坏行保留不归档', () => {
+  const dir = makeTempDir('agyp-audit-merge-');
+  try {
+    // #17：非法参数不能静默回退为 0
+    assert.throws(() => parseNonNegativeIntStrict('1O', '--keep-merged'), /非负整数/);
+    assert.throws(() => parseNonNegativeIntStrict('-1', '--keep'), /非负整数/);
+    assert.equal(parseNonNegativeIntStrict('10', '--keep'), 10);
+
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb-pocket');
+    const passphrase = 'MergeAudit#2026';
+
+    // 写入两份增量：第一份含较新 Notes.md + 一行损坏 JSONL；第二份含较旧 notes.md + 完好记录
+    const delta1 = encryptBuffer(
+      packEntriesToBuffer(
+        [
+          {
+            relPath: 'memory/topics/Notes.md',
+            data: '---\ntitle: Notes\nupdated: 2026-11-29\n---\n最新正文\n',
+          },
+          {
+            relPath: 'memory/memories/d-test.jsonl',
+            data: '{"id":"mem-ok-1","summary":"完好行"}\n{"id":"broken-half\n',
+          },
+        ],
+        { capturedAt: '2026-11-29T08:00:00Z' }
+      ),
+      passphrase
+    );
+    const delta2 = encryptBuffer(
+      packEntriesToBuffer(
+        [
+          {
+            relPath: 'memory/topics/notes.md',
+            data: '---\ntitle: notes\nupdated: 2026-11-20\n---\n较旧正文\n',
+          },
+          {
+            relPath: 'memory/memories/d-clean.jsonl',
+            data: '{"id":"mem-ok-2","summary":"干净包"}\n',
+          },
+        ],
+        { capturedAt: '2026-11-29T09:00:00Z' }
+      ),
+      passphrase
+    );
+    fs.mkdirSync(path.join(pocketDir, 'vault'), { recursive: true });
+    fs.writeFileSync(path.join(pocketDir, 'vault', 'guest-delta-20261129-080000.agyp.enc'), delta1);
+    fs.writeFileSync(path.join(pocketDir, 'vault', 'guest-delta-20261129-090000.agyp.enc'), delta2);
+
+    const plan = planDeltaMerge({ pocketDir, passphrase, env: mainHost.env });
+    assert.equal(plan.summary.corruptLineCount, 1);
+    assert.equal(plan.corruptLines[0].lineNumber, 2);
+    assert.equal(plan.summary.topicsAdd, 1);
+
+    const mergeRes = applyDeltaMerge({
+      pocketDir,
+      passphrase,
+      env: mainHost.env,
+      keepMerged: 0,
+    });
+    assert.equal(mergeRes.ok, true);
+    // #19：较新 Notes.md 胜出，不被较旧 notes.md 覆盖
+    const topicContent = fs.readFileSync(
+      path.join(mainHost.env.homeDir, '.agy-memory', 'topics', 'Notes.md'),
+      'utf8'
+    );
+    assert.equal(topicContent.includes('最新正文'), true);
+    // #20：含坏行的 delta1 留在待处理区，不参与归档和 keepMerged=0 清空；完好包正常归档清理
+    assert.equal(
+      fs.existsSync(path.join(pocketDir, 'vault', 'guest-delta-20261129-080000.agyp.enc')),
+      true
+    );
+    assert.equal(
+      fs.existsSync(path.join(pocketDir, 'vault', 'guest-delta-20261129-090000.agyp.enc')),
+      false
+    );
+    assert.equal(mergeRes.archivedFiles.includes('guest-delta-20261129-090000.agyp.enc'), true);
+    assert.equal(mergeRes.archivedFiles.includes('guest-delta-20261129-080000.agyp.enc'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('二轮复审终版加固回归: deploying防误带私记、清理暂存目录、缺vault验密、锁损坏应急还原、引号URL、旧明文清理与panel参数校验', () => {
+  const dir = makeTempDir('agyp-audit-r2-');
+  try {
+    // 1. 带引号的 git config URL 脱敏
+    assert.equal(
+      sanitizeGitRemoteUrl('"https://user:ghp_QUOTED_SECRET@github.com/org/mem.git"'),
+      'https://github.com/org/mem.git'
+    );
+
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb-pocket');
+    const passphrase = 'Round2Pass#2026';
+
+    // 先在 U 盘模拟遗留一版旧版明文 host-OLD.agyp，打包刷新应自动清理
+    fs.mkdirSync(path.join(pocketDir, 'host-backup'), { recursive: true });
+    fs.writeFileSync(path.join(pocketDir, 'host-backup', 'host-OLDPC-20260101.agyp'), 'OLD_PLAIN', 'utf8');
+
+    const ghManifest = createDefaultManifest();
+    ghManifest.repos.memoryData.repo = 'https://github.com/example/mem.git';
+    packPocket({
+      manifest: ghManifest,
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+    assert.equal(
+      fs.existsSync(path.join(pocketDir, 'host-backup', 'host-OLDPC-20260101.agyp')),
+      false
+    );
+
+    // 2. 面板参数严格校验：拒绝 -1 / 0.5
+    assert.throws(
+      () => mergeGuestDeltasFromPanel({ destDir: pocketDir, passphrase, env: mainHost.env, keepMerged: -1 }),
+      /非负整数/
+    );
+    assert.throws(
+      () => cleanMergedDeltasFromPanel({ destDir: pocketDir, keep: 0.5 }),
+      /非负整数/
+    );
+
+    // 3. 借机降临中途失败（stage === deploying 且残留 .agy-memory.staging-*）时清痕：跳过增量不带宿主私记，且清干净 staging 目录
+    const guestRoot = path.join(dir, 'guest-pc');
+    const guestHome = path.join(guestRoot, 'home');
+    fs.mkdirSync(path.join(guestHome, '.agy-memory', 'memories'), { recursive: true });
+    fs.writeFileSync(
+      path.join(guestHome, '.agy-memory', 'memories', 'host-only.jsonl'),
+      '{"id":"host-1","summary":"friend private memory"}\n',
+      'utf8'
+    );
+    const guestEnv = {
+      homeDir: guestHome,
+      localAppData: path.join(guestRoot, 'local'),
+      appData: path.join(guestRoot, 'roaming'),
+      nodeExe: process.execPath,
+      hostName: 'GUEST-R2',
+      userName: 'friend',
+      platform: 'win32',
+    };
+
+    assert.throws(
+      () =>
+        descendPocket({
+          pocketDir,
+          passphrase,
+          mode: 'guest',
+          source: 'online',
+          env: guestEnv,
+          gitRunner: (args) => {
+            const target = args[args.length - 1];
+            fs.mkdirSync(target, { recursive: true });
+            fs.writeFileSync(path.join(target, 'partial.txt'), 'LEAK_STAGING', 'utf8');
+            return { ok: false, stderr: 'simulated clone abort' };
+          },
+        }),
+      /强制在线拉取记忆失败/
+    );
+
+    // 确认此刻处于 deploying 阶段，且宿主暂存目录仍在；执行清痕回滚
+    const activeSess = JSON.parse(fs.readFileSync(getActiveSessionPath(pocketDir), 'utf8'));
+    assert.equal(activeSess.stage, 'deploying');
+    const cleanInterrupted = restoreHostAndClean({ pocketDir, passphrase, env: guestEnv });
+    assert.equal(cleanInterrupted.ok, true);
+    assert.equal(cleanInterrupted.deltaSavedPath, '');
+    assert.equal(cleanInterrupted.warnings.some((w) => w.includes('未部署完成')), true);
+    assert.equal(
+      fs.readdirSync(guestHome).some((n) => n.startsWith('.agy-memory.staging-')),
+      false
+    );
+    assert.equal(
+      fs.existsSync(path.join(guestHome, '.agy-memory', 'memories', 'host-only.jsonl')),
+      true
+    );
+
+    // 4. 正常借机后：单独删掉 vault.enc.json 仍拒绝错误口令；宿主锁损坏时 --force + 正确口令可走 wrappedHostKey 应急还原
+    descendPocket({
+      pocketDir,
+      passphrase,
+      mode: 'guest',
+      source: 'offline',
+      env: guestEnv,
+    });
+    const savedVaultBuf = fs.readFileSync(path.join(pocketDir, 'vault', 'vault.enc.json'));
+    fs.rmSync(path.join(pocketDir, 'vault', 'vault.enc.json'), { force: true });
+    assert.throws(
+      () => restoreHostAndClean({ pocketDir, passphrase: 'WRONG', env: guestEnv }),
+      /解密失败|口令错误/
+    );
+    fs.writeFileSync(path.join(pocketDir, 'vault', 'vault.enc.json'), savedVaultBuf);
+
+    // 破坏宿主锁文件后用 --force + 正确主口令应急还原
+    fs.writeFileSync(getGuestLockPath(guestEnv), '{broken-lock', 'utf8');
+    const emergencyRes = restoreHostAndClean({
+      pocketDir,
+      passphrase,
+      env: guestEnv,
+      force: true,
+    });
+    assert.equal(emergencyRes.ok, true);
+    assert.equal(
+      fs.existsSync(path.join(guestHome, '.agy-memory', 'memories', 'host-only.jsonl')),
+      true
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('三轮 FINAL 验收回归 P0-1/B1: 清痕仅删本会话带归属标记的精确暂存目录，失败自动注销登记且绝不误删宿主新建目录', () => {
+  const dir = makeTempDir('agyp-final-b1-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb-pocket');
+    const passphrase = 'FinalB1Pass#2026';
+
+    const ghManifest = createDefaultManifest();
+    ghManifest.repos.memoryData.repo = 'https://github.com/example/mem.git';
+    packPocket({
+      manifest: ghManifest,
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+
+    const guestRoot = path.join(dir, 'guest-pc');
+    const guestHome = path.join(guestRoot, 'home');
+    const manualDir = path.join(guestHome, '.agy-memory.staging-manual');
+    fs.mkdirSync(manualDir, { recursive: true });
+    fs.writeFileSync(path.join(manualDir, 'unique.txt'), 'HOST_UNIQUE_KEEP', 'utf8');
+
+    const guestEnv = {
+      homeDir: guestHome,
+      localAppData: path.join(guestRoot, 'local'),
+      appData: path.join(guestRoot, 'roaming'),
+      nodeExe: process.execPath,
+      hostName: 'GUEST-FINAL-B1',
+      userName: 'friend',
+      platform: 'win32',
+    };
+
+    // 1. 离线借机并正常清痕：宿主原有的 .agy-memory.staging-manual 必须完好无损
+    descendPocket({
+      pocketDir,
+      passphrase,
+      mode: 'guest',
+      source: 'offline',
+      env: guestEnv,
+    });
+    const offlineClean = restoreHostAndClean({ pocketDir, passphrase, env: guestEnv });
+    assert.equal(offlineClean.ok, true);
+    assert.equal(fs.readFileSync(path.join(manualDir, 'unique.txt'), 'utf8'), 'HOST_UNIQUE_KEEP');
+
+    // 2. 在线借机中途失败正常返回后：暂存目录已删除且 stagingMemoryDir 已自动注销，宿主同前缀新建目录不被误删
+    let seenStagingParentName = '';
+    assert.throws(
+      () =>
+        descendPocket({
+          pocketDir,
+          passphrase,
+          mode: 'guest',
+          source: 'online',
+          env: guestEnv,
+          gitRunner: (args) => {
+            const target = args[args.length - 1];
+            seenStagingParentName = path.basename(path.dirname(target));
+            fs.mkdirSync(target, { recursive: true });
+            fs.writeFileSync(path.join(target, 'partial.txt'), 'SESSION_STAGING', 'utf8');
+            return { ok: false, stderr: 'simulated clone abort' };
+          },
+        }),
+      /强制在线拉取记忆失败/
+    );
+    const activeSessAfterFail = JSON.parse(fs.readFileSync(getActiveSessionPath(pocketDir), 'utf8'));
+    assert.equal('stagingMemoryDir' in activeSessAfterFail, false);
+    const rebuiltSamePath = path.join(guestHome, seenStagingParentName);
+    fs.mkdirSync(rebuiltSamePath, { recursive: true });
+    fs.writeFileSync(path.join(rebuiltSamePath, 'host-new-file.txt'), 'HOST_REBUILT_KEEP', 'utf8');
+
+    const cleanAfterDeregister = restoreHostAndClean({ pocketDir, passphrase, env: guestEnv });
+    assert.equal(cleanAfterDeregister.ok, true);
+    assert.equal(fs.readFileSync(path.join(rebuiltSamePath, 'host-new-file.txt'), 'utf8'), 'HOST_REBUILT_KEEP');
+    assert.equal(fs.readFileSync(path.join(manualDir, 'unique.txt'), 'utf8'), 'HOST_UNIQUE_KEEP');
+
+    // 3. 模拟强杀遗留（active-session.json 仍登记着 stagingMemoryDir）：
+    // 3a) 无归属标记（已被宿主替换成自己的目录）-> 绝不误删，仅警告保留
+    assert.throws(
+      () =>
+        descendPocket({
+          pocketDir,
+          passphrase,
+          mode: 'guest',
+          source: 'online',
+          env: guestEnv,
+          gitRunner: () => ({ ok: false, stderr: 'abort' }),
+        }),
+      /强制在线拉取记忆失败/
+    );
+    const sessKill = JSON.parse(fs.readFileSync(getActiveSessionPath(pocketDir), 'utf8'));
+    const orphanStagingName = `.agy-memory.staging-${sessKill.sessionId}-orphan`;
+    const orphanStagingDir = path.join(guestHome, orphanStagingName);
+    recordGuestStagingDir(pocketDir, sessKill.sessionId, orphanStagingName);
+    fs.mkdirSync(orphanStagingDir, { recursive: true });
+    fs.writeFileSync(path.join(orphanStagingDir, 'host-owned.txt'), 'NO_OWNER_MARKER', 'utf8');
+
+    const cleanNoOwner = restoreHostAndClean({ pocketDir, passphrase, env: guestEnv });
+    assert.equal(cleanNoOwner.ok, true);
+    assert.equal(fs.readFileSync(path.join(orphanStagingDir, 'host-owned.txt'), 'utf8'), 'NO_OWNER_MARKER');
+    assert.equal(cleanNoOwner.warnings.some((w) => w.includes('不含本会话归属标记')), true);
+
+    // 3b) 带匹配归属标记（确实是本会话强杀遗留）-> 精准删除并零残留
+    assert.throws(
+      () =>
+        descendPocket({
+          pocketDir,
+          passphrase,
+          mode: 'guest',
+          source: 'online',
+          env: guestEnv,
+          gitRunner: () => ({ ok: false, stderr: 'abort' }),
+        }),
+      /强制在线拉取记忆失败/
+    );
+    const sessKillOwned = JSON.parse(fs.readFileSync(getActiveSessionPath(pocketDir), 'utf8'));
+    const ownedStagingName = `.agy-memory.staging-${sessKillOwned.sessionId}-owned`;
+    const ownedStagingDir = path.join(guestHome, ownedStagingName);
+    recordGuestStagingDir(pocketDir, sessKillOwned.sessionId, ownedStagingName);
+    fs.mkdirSync(ownedStagingDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(ownedStagingDir, STAGING_OWNER_FILE),
+      JSON.stringify({ sessionId: sessKillOwned.sessionId }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(ownedStagingDir, 'leak.txt'), 'SHOULD_REMOVE', 'utf8');
+
+    const cleanOwned = restoreHostAndClean({ pocketDir, passphrase, env: guestEnv });
+    assert.equal(cleanOwned.ok, true);
+    assert.equal(fs.existsSync(ownedStagingDir), false);
+    assert.equal(fs.readFileSync(path.join(manualDir, 'unique.txt'), 'utf8'), 'HOST_UNIQUE_KEEP');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('三轮 FINAL 验收回归 P0-2/B5: 永久换机不误删既有 .prev-<pid> 与外部 staging，提交被抢占时自动移开冲突并还原原目录', () => {
+  const dir = makeTempDir('agyp-final-b5-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb-pocket');
+    const passphrase = 'FinalB5Pass#2026';
+
+    const ghManifest = createDefaultManifest();
+    ghManifest.repos.memoryData.repo = 'https://github.com/example/mem.git';
+    packPocket({
+      manifest: ghManifest,
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+
+    const targetRoot = path.join(dir, 'target-pc');
+    const targetHome = path.join(targetRoot, 'home');
+    const targetMem = path.join(targetHome, '.agy-memory');
+    const existingPrevPid = path.join(targetHome, `.agy-memory.prev-${process.pid}`);
+    const existingExternalStaging = path.join(targetHome, '.agy-memory.staging-external');
+    fs.mkdirSync(targetMem, { recursive: true });
+    fs.writeFileSync(path.join(targetMem, 'current.txt'), 'OLD_TARGET_MEMORY', 'utf8');
+    fs.mkdirSync(existingPrevPid, { recursive: true });
+    fs.writeFileSync(path.join(existingPrevPid, 'old-recovery.txt'), 'KEEP_OLD_RECOVERY', 'utf8');
+    fs.mkdirSync(existingExternalStaging, { recursive: true });
+    fs.writeFileSync(path.join(existingExternalStaging, 'ext.txt'), 'KEEP_EXTERNAL_STAGING', 'utf8');
+
+    const targetEnv = {
+      homeDir: targetHome,
+      localAppData: path.join(targetRoot, 'local'),
+      appData: path.join(targetRoot, 'roaming'),
+      nodeExe: process.execPath,
+      hostName: 'TARGET-FINAL-B5',
+      userName: 'user',
+      platform: 'win32',
+    };
+
+    // 1. 永久模式在线克隆失败与成功：绝不删除外部 staging 与既有的 .agy-memory.prev-<pid>
+    assert.throws(
+      () =>
+        descendPocket({
+          pocketDir,
+          passphrase,
+          mode: 'permanent',
+          source: 'online',
+          skipScheduledTask: true,
+          env: targetEnv,
+          gitRunner: () => ({ ok: false, stderr: 'fail' }),
+        }),
+      /强制在线拉取记忆失败/
+    );
+    assert.equal(fs.readFileSync(path.join(existingExternalStaging, 'ext.txt'), 'utf8'), 'KEEP_EXTERNAL_STAGING');
+
+    const permRes = descendPocket({
+      pocketDir,
+      passphrase,
+      mode: 'permanent',
+      source: 'online',
+      skipScheduledTask: true,
+      env: targetEnv,
+      gitRunner: (args) => {
+        const target = args[args.length - 1];
+        fs.mkdirSync(path.join(target, 'memories'), { recursive: true });
+        fs.writeFileSync(path.join(target, 'memories', 'cloned.jsonl'), '{"id":"cloned"}\n', 'utf8');
+        return { ok: true };
+      },
+    });
+    assert.equal(permRes.ok, true);
+    assert.equal(fs.readFileSync(path.join(existingPrevPid, 'old-recovery.txt'), 'utf8'), 'KEEP_OLD_RECOVERY');
+    assert.equal(fs.readFileSync(path.join(existingExternalStaging, 'ext.txt'), 'utf8'), 'KEEP_EXTERNAL_STAGING');
+    assert.equal(fs.existsSync(path.join(targetMem, 'memories', 'cloned.jsonl')), true);
+
+    // 2. 提交阶段客户端重建非空 .agy-memory 抢占目标位：移入原子冲突容器 .conflict-*/captured 并把原目录完整迁回
+    const stagingDir = path.join(targetHome, '.agy-memory.staging-race');
+    fs.mkdirSync(stagingDir, { recursive: true });
+    fs.writeFileSync(path.join(stagingDir, 'new.txt'), 'NEW_DATA', 'utf8');
+    fs.writeFileSync(path.join(targetMem, 'precious-old.txt'), 'PRECIOUS_OLD', 'utf8');
+
+    assert.throws(
+      () =>
+        replaceDirWithBackup(stagingDir, targetMem, {
+          renameSync: (src, dst) => {
+            if (src === stagingDir && dst === targetMem) {
+              // 模拟客户端在原目录移出后、新目录移入前重建了非空 .agy-memory
+              fs.mkdirSync(targetMem, { recursive: true });
+              fs.writeFileSync(path.join(targetMem, 'client-rebuilt.txt'), 'CLIENT_REBUILT', 'utf8');
+              const err = new Error('EEXIST: target recreated by client');
+              err.code = 'EEXIST';
+              throw err;
+            }
+            return fs.renameSync(src, dst);
+          },
+        }),
+      /完整恢复原目录/
+    );
+    assert.equal(fs.readFileSync(path.join(targetMem, 'precious-old.txt'), 'utf8'), 'PRECIOUS_OLD');
+    const conflictRoots = fs.readdirSync(targetHome).filter((n) => n.startsWith('.agy-memory.conflict-'));
+    assert.equal(conflictRoots.length, 1);
+    assert.equal(
+      fs.readFileSync(path.join(targetHome, conflictRoots[0], 'captured', 'client-rebuilt.txt'), 'utf8'),
+      'CLIENT_REBUILT'
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('三轮 FINAL 验收回归 P0-3/#10 + P1: 并发发布互斥、写满ENOSPC无残留、摘要占用不拆散两代密文与成对回滚', () => {
+  const dir = makeTempDir('agyp-final-p0-3-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb-pocket');
+    const passphrase = 'FinalMetaPass#2026';
+
+    // 第一代正常打包
+    packPocket({
+      manifest: mainHost.manifest,
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+
+    // 并发发布互斥：第一个发布者在提交途中，第二个同时打包同一目标必须立即报 VAULT_BUSY
+    const vaultDir = path.join(pocketDir, 'vault');
+    const snapPath = path.join(vaultDir, 'snapshot.agyp.enc');
+    let concurrentErr = null;
+    let triedConcurrent = false;
+    packPocket({
+      manifest: mainHost.manifest,
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+      _renameSync: (src, dst) => {
+        if (!triedConcurrent && dst === snapPath && src.endsWith('.tmp')) {
+          triedConcurrent = true;
+          try {
+            packPocket({
+              manifest: mainHost.manifest,
+              passphrase,
+              destDir: pocketDir,
+              includeRuntime: false,
+              sourceRoot: REPO_ROOT,
+              env: mainHost.env,
+            });
+          } catch (err) {
+            concurrentErr = err;
+          }
+        }
+        return fs.renameSync(src, dst);
+      },
+    });
+    assert.equal(triedConcurrent, true);
+    assert.equal(concurrentErr?.code, 'VAULT_BUSY');
+    assert.equal(fs.existsSync(path.join(vaultDir, '.commit.lock')), false);
+
+    // P1：模拟写完 snapTmp 后写入 vaultTmp 时遇到 ENOSPC，不得留下任何 .tmp 或 .commit.lock
+    const vaultPath = path.join(vaultDir, 'vault.enc.json');
+    assert.throws(
+      () =>
+        packPocket({
+          manifest: mainHost.manifest,
+          passphrase,
+          destDir: pocketDir,
+          includeRuntime: false,
+          sourceRoot: REPO_ROOT,
+          env: mainHost.env,
+          _writeFileSync: (file, data, options) => {
+            if (typeof file === 'string' && file.startsWith(`${vaultPath}.`) && file.endsWith('.tmp')) {
+              const err = new Error('ENOSPC: no space left on device');
+              err.code = 'ENOSPC';
+              throw err;
+            }
+            return fs.writeFileSync(file, data, options);
+          },
+        }),
+      /ENOSPC/
+    );
+    const leftoverAfterEnospc = fs
+      .readdirSync(vaultDir)
+      .filter((n) => n.endsWith('.tmp') || n.endsWith('.prev') || n === '.commit.lock');
+    assert.deepEqual(leftoverAfterEnospc, []);
+    assert.equal(verifyPocketVault({ pocketDir, passphrase, env: mainHost.env }).ok, true);
+
+    // 第二代打包：新配置写入，仅 pocket-meta.json 模拟 EBUSY 失败
+    const cfgPath = path.join(mainHost.env.homeDir, '.gemini', 'config', 'config.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({ userSettings: { gen: 2 } }, null, 2), 'utf8');
+    const metaPath = path.join(vaultDir, 'pocket-meta.json');
+    const gen2Res = packPocket({
+      manifest: mainHost.manifest,
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+      _renameSync: (src, dst) => {
+        if (dst === metaPath) {
+          const err = new Error('EBUSY: pocket-meta.json locked');
+          err.code = 'EBUSY';
+          throw err;
+        }
+        return fs.renameSync(src, dst);
+      },
+    });
+    assert.equal(gen2Res.ok, true);
+    assert.equal(gen2Res.metaUpdated, false);
+    assert.equal(gen2Res.warnings.some((w) => w.includes('pocket-meta.json')), true);
+
+    // 验证第二代两份密文成套生效：验包与降临均能还原 gen: 2
+    const verifyGen2 = verifyPocketVault({ pocketDir, passphrase, env: mainHost.env });
+    assert.equal(verifyGen2.ok, true);
+    const descendHome2 = path.join(dir, 'descend-gen2');
+    descendPocket({
+      pocketDir,
+      passphrase,
+      mode: 'permanent',
+      source: 'offline',
+      skipScheduledTask: true,
+      env: {
+        ...mainHost.env,
+        homeDir: descendHome2,
+        localAppData: path.join(descendHome2, 'local'),
+        appData: path.join(descendHome2, 'roaming'),
+      },
+    });
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(descendHome2, '.gemini', 'config', 'config.json'), 'utf8'))
+        .userSettings.gen,
+      2
+    );
+
+    // 第三代打包：snapshot 已提交，模拟 vault.enc.json 替换失败 -> 必须成对回滚到第二代
+    fs.writeFileSync(cfgPath, JSON.stringify({ userSettings: { gen: 3 } }, null, 2), 'utf8');
+    assert.throws(
+      () =>
+        packPocket({
+          manifest: mainHost.manifest,
+          passphrase,
+          destDir: pocketDir,
+          includeRuntime: false,
+          sourceRoot: REPO_ROOT,
+          env: mainHost.env,
+          _renameSync: (src, dst) => {
+            if (dst === vaultPath && src.endsWith('.tmp')) {
+              const err = new Error('EBUSY: vault.enc.json locked');
+              err.code = 'EBUSY';
+              throw err;
+            }
+            return fs.renameSync(src, dst);
+          },
+        }),
+      /vault\.enc\.json locked/
+    );
+
+    // 验证第二代未受损：验包通过且降临还原仍是 gen: 2
+    const verifyAfterRollback = verifyPocketVault({ pocketDir, passphrase, env: mainHost.env });
+    assert.equal(verifyAfterRollback.ok, true);
+    const descendHomeRollback = path.join(dir, 'descend-rollback');
+    descendPocket({
+      pocketDir,
+      passphrase,
+      mode: 'permanent',
+      source: 'offline',
+      skipScheduledTask: true,
+      env: {
+        ...mainHost.env,
+        homeDir: descendHomeRollback,
+        localAppData: path.join(descendHomeRollback, 'local'),
+        appData: path.join(descendHomeRollback, 'roaming'),
+      },
+    });
+    assert.equal(
+      JSON.parse(
+        fs.readFileSync(path.join(descendHomeRollback, '.gemini', 'config', 'config.json'), 'utf8')
+      ).userSettings.gen,
+      2
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('三轮 FINAL 验收回归 #13: Git config 引号+行尾注释(#/;)及含#凭据单次解析脱敏、origin精确大小写匹配', () => {
+  const dir = makeTempDir('agyp-final-13-');
+  try {
+    assert.equal(
+      sanitizeGitRemoteUrl('"https://user:ghp_HASH_COMMENT@github.com/org/repo.git" # trailing comment'),
+      'https://github.com/org/repo.git'
+    );
+    assert.equal(
+      sanitizeGitRemoteUrl('"https://user:ghp_SEMI_COMMENT@github.com/org/repo.git" ; semicolon comment'),
+      'https://github.com/org/repo.git'
+    );
+    assert.equal(
+      sanitizeGitRemoteUrl("'https://user:ghp_SINGLE_QUOTED@github.com/org/repo.git' # comment"),
+      'https://github.com/org/repo.git'
+    );
+    assert.equal(
+      sanitizeGitRemoteUrl('https://user:ghp_UNQUOTED@github.com/org/repo.git # comment'),
+      'https://github.com/org/repo.git'
+    );
+    assert.equal(
+      sanitizeGitRemoteUrl('"https://user:pass#withhash@github.com/org/repo.git" # comment'),
+      'https://github.com/org/repo.git'
+    );
+
+    const homeDir = path.join(dir, 'home');
+    const gitDir = path.join(homeDir, '.agy-memory', '.git');
+    fs.mkdirSync(gitDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(gitDir, 'config'),
+      [
+        '[core]',
+        '\trepositoryformatversion = 0',
+        '[remote "origin"]',
+        '\turl = "https://alice:pass#withhash@github.com/alice/mem.git" # origin url',
+        '\tfetch = +refs/heads/*:refs/remotes/origin/*',
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+    const prof = discoverLocalProfile({
+      homeDir,
+      localAppData: path.join(dir, 'local'),
+      appData: path.join(dir, 'roaming'),
+      nodeExe: process.execPath,
+    });
+    assert.equal(prof.assets.memoryRepo, 'https://github.com/alice/mem.git');
+
+    // [remote "origin"] 无 url 时，绝不跨节误读 [remote "Origin"] 或 [remote "upstream"]
+    fs.writeFileSync(
+      path.join(gitDir, 'config'),
+      [
+        '[remote "origin"]',
+        '\tfetch = +refs/heads/*:refs/remotes/origin/*',
+        '[remote "Origin"]',
+        '\turl = "https://eve:ghp_UPPER_ORIGIN_PAT@github.com/eve/mem.git"',
+        '[remote "upstream"]',
+        '\turl = "https://bob:ghp_UPSTREAM_PAT@github.com/bob/mem.git"',
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+    const profNoOriginUrl = discoverLocalProfile({
+      homeDir,
+      localAppData: path.join(dir, 'local'),
+      appData: path.join(dir, 'roaming'),
+      nodeExe: process.execPath,
+    });
+    assert.equal(profNoOriginUrl.assets.memoryRepo, '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('借机降临与清痕互斥，克隆退出后立即注销，保留同址宿主文件', () => {
+  const dir = makeTempDir('agyp-staging-owner-');
+  try {
+    const { env } = buildSimulatedMainHost(path.join(dir, 'host'));
+    const pocketDir = path.join(dir, 'pocket');
+    const passphrase = 'test-staging-owner';
+    const manifest = createDefaultManifest();
+    manifest.repos.memoryData.repo = 'https://example.org/demo.git';
+    packPocket({ manifest, passphrase, destDir: pocketDir, includeRuntime: false, env });
+    const opts = { pocketDir, passphrase, env };
+    let root;
+    assert.throws(() => descendPocket({
+      ...opts, mode: 'guest', source: 'online',
+      gitRunner(args) {
+        root = path.dirname(args.at(-1));
+        assert.throws(() => restoreHostAndClean(opts), /宿主正在降临或清痕/);
+        const script = "import {restoreHostAndClean} from './lib/guest-guard.mjs';" +
+          "try { restoreHostAndClean(JSON.parse(process.argv[1])); process.exitCode=2; }" +
+          "catch(e) { if(!/宿主正在降临或清痕/.test(e.message)) throw e; }";
+        const child = spawnSync(process.execPath,
+          ['--input-type=module', '-e', script, JSON.stringify(opts)],
+          { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true, timeout: 10000 });
+        assert.equal(child.status, 0, child.stderr);
+        assert.equal(fs.existsSync(path.join(root, STAGING_OWNER_FILE)), true);
+        return { ok: false, stderr: 'fixture offline' };
+      },
+    }), /fixture offline/);
+    const session = JSON.parse(fs.readFileSync(getActiveSessionPath(pocketDir), 'utf8'));
+    assert.equal(Object.hasOwn(session, 'stagingMemoryDir'), false);
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, 'host.txt'), 'keep');
+    assert.equal(restoreHostAndClean(opts).ok, true);
+    assert.equal(fs.readFileSync(path.join(root, 'host.txt'), 'utf8'), 'keep');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('占用时保留暂存归属，清理成功即注销，后续恢复失败也可重试', t => {
+  const dir = makeTempDir('agyp-staging-retry-');
+  try {
+    const { env } = buildSimulatedMainHost(path.join(dir, 'host'));
+    const pocketDir = path.join(dir, 'pocket');
+    const passphrase = 'test-staging-retry';
+    const extra = { id: 'retry-data', dirName: '.retry-data' };
+    const opts = { env, pocketDir, passphrase };
+    const { sessionId } = snapshotHostBeforeGuest({ ...opts, extraDataDirs: [extra] });
+    const name = '.agy-memory.staging-' + sessionId;
+    const root = path.join(env.homeDir, name);
+    const marker = path.join(root, STAGING_OWNER_FILE);
+    const child = path.join(root, 'repo');
+    fs.mkdirSync(child, { recursive: true });
+    fs.writeFileSync(marker, JSON.stringify({ sessionId }));
+    recordGuestStagingDir(pocketDir, sessionId, name);
+    const read = () => JSON.parse(fs.readFileSync(getActiveSessionPath(pocketDir), 'utf8'));
+    const realRm = fs.rmSync;
+    let blocked = child;
+    t.mock.method(fs, 'rmSync', (file, options) => {
+      if (file === blocked) throw Object.assign(new Error('fixture busy'), { code: 'EBUSY' });
+      return realRm(file, options);
+    });
+    assert.throws(() => restoreHostAndClean(opts), { code: 'EBUSY' });
+    assert.equal(read().stagingMemoryDir, name);
+    assert.equal(JSON.parse(fs.readFileSync(marker, 'utf8')).sessionId, sessionId);
+    blocked = path.join(env.homeDir, extra.dirName);
+    assert.throws(() => restoreHostAndClean(opts), { code: 'EBUSY' });
+    assert.equal(fs.existsSync(root), false);
+    assert.equal(Object.hasOwn(read(), 'stagingMemoryDir'), false);
+    blocked = '';
+    assert.equal(restoreHostAndClean(opts).ok, true);
+  } finally {
+    t.mock.restoreAll();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('提交锁写满与 I/O 错误可重试，竞争者保留原锁', async t => {
+  const { commitVaultArtifacts } = await import('../lib/collector.mjs');
+  const vaultDir = makeTempDir('agyp-commit-lock-');
+  const lock = path.join(vaultDir, '.commit.lock');
+  const commit = () => commitVaultArtifacts({
+    vaultDir, encryptedSnapshot: Buffer.from('fixture'), vaultEnvelope: {}, pocketMeta: {},
+  });
+  try {
+    const mkdir = fs.mkdirSync;
+    const write = fs.writeFileSync;
+    let fault = 'ENOSPC';
+    t.mock.method(fs, 'mkdirSync', (file, options) => {
+      if (file === lock && fault) throw Object.assign(new Error(fault), { code: fault });
+      return mkdir(file, options);
+    });
+    t.mock.method(fs, 'writeFileSync', (file, data, options) => {
+      if (file === lock) {
+        const fd = fs.openSync(file, 'wx');
+        fs.closeSync(fd);
+        throw Object.assign(new Error('fixture full after create'), { code: 'ENOSPC' });
+      }
+      return write(file, data, options);
+    });
+    for (const code of ['ENOSPC', 'EIO']) {
+      fault = code;
+      assert.throws(commit, { code });
+      assert.equal(fs.existsSync(lock), false);
+    }
+    fault = '';
+    assert.equal(commit().metaUpdated, true);
+    assert.equal(fs.existsSync(lock), false);
+    write(lock, 'existing R5 lock', { flag: 'wx' });
+    assert.throws(commit, { code: 'VAULT_BUSY' });
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'existing R5 lock');
+  } finally {
+    t.mock.restoreAll();
+    fs.rmSync(vaultDir, { recursive: true, force: true });
+  }
+});
+
+test('提交锁遇瞬时占用重试，并保留已换入的锁', async t => {
+  const { commitVaultArtifacts } = await import('../lib/collector.mjs');
+  const vaultDir = makeTempDir('agyp-lock-release-');
+  const lock = path.join(vaultDir, '.commit.lock');
+  const old = path.join(vaultDir, 'old-lock');
+  const rmdir = fs.rmdirSync;
+  let calls = 0;
+  try {
+    t.mock.method(fs, 'rmdirSync', (file, options) => {
+      if (file === lock && ++calls === 1) {
+        fs.renameSync(lock, old);
+        fs.mkdirSync(lock);
+        throw Object.assign(new Error('fixture busy'), { code: 'EBUSY' });
+      }
+      return rmdir(file, options);
+    });
+    commitVaultArtifacts({ vaultDir, encryptedSnapshot: Buffer.from('fixture'), vaultEnvelope: {}, pocketMeta: {} });
+    assert.equal(calls, 1);
+    assert.equal(fs.statSync(lock).isDirectory(), true);
+  } finally {
+    t.mock.restoreAll();
+    fs.rmSync(vaultDir, { recursive: true, force: true });
+  }
+});
+
+test('清痕保留替换暂存根的目录链接和宿主文件', () => {
+  const dir = makeTempDir('agyp-staging-junction-');
+  try {
+    const { env } = buildSimulatedMainHost(path.join(dir, 'host'));
+    const opts = { env, pocketDir: path.join(dir, 'pocket'), passphrase: 'test-junction' };
+    const { sessionId } = snapshotHostBeforeGuest(opts);
+    const name = '.agy-memory.staging-' + sessionId;
+    const root = path.join(env.homeDir, name);
+    const external = path.join(dir, 'external');
+    fs.mkdirSync(external);
+    fs.writeFileSync(path.join(external, STAGING_OWNER_FILE), JSON.stringify({ sessionId }));
+    fs.writeFileSync(path.join(external, 'host.txt'), 'keep');
+    fs.symlinkSync(external, root, process.platform === 'win32' ? 'junction' : 'dir');
+    recordGuestStagingDir(opts.pocketDir, sessionId, name);
+    assert.equal(restoreHostAndClean(opts).ok, true);
+    assert.equal(fs.lstatSync(root).isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(path.join(external, 'host.txt'), 'utf8'), 'keep');
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

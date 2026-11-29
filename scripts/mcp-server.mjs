@@ -26,9 +26,9 @@ const DEFAULT_PANEL_HTML_PATH = path.resolve(
 const PKG_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    return pkg.version || '0.2.0';
+    return pkg.version || '0.3.1';
   } catch {
-    return '0.2.0';
+    return '0.3.1';
   }
 })();
 
@@ -348,10 +348,12 @@ async function handleToolCall(name, args = {}) {
     if (typeof args.passphrase === 'string' && args.passphrase) {
       sessionPassphrase = args.passphrase;
     }
-    return appResult(
-      `验包通过：共 ${verifyRes.entryCount} 个文件 SHA-256 完整`,
-      verifyRes
-    );
+    const failedCount = Number(verifyRes.failedDeltaCount || 0);
+    const summaryText =
+      failedCount > 0
+        ? `主快照通过（${verifyRes.entryCount} 个文件完整），但有 ${failedCount} 份借机增量解密失败`
+        : `验包通过：共 ${verifyRes.entryCount} 个文件 SHA-256 完整`;
+    return appResult(summaryText, verifyRes);
   }
 
   if (name === 'pocket_ui_save_manifest') {

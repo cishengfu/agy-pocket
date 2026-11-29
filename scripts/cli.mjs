@@ -6,6 +6,7 @@ import { discoverLocalProfile, packPocket } from '../lib/collector.mjs';
 import {
   DEFAULT_KEEP_MERGED,
   applyDeltaMerge,
+  parseNonNegativeIntStrict,
   planDeltaMerge,
   pruneMergedDeltas,
 } from '../lib/delta-merge.mjs';
@@ -156,6 +157,11 @@ async function main() {
     if (res.runtimeCopied.length > 0) {
       console.log(`- 便携运行时：${res.runtimeCopied.map((r) => `${r.name}(${r.updated ? '已更新' : '已复用'})`).join(', ')}`);
     }
+    if (Array.isArray(res.warnings) && res.warnings.length > 0) {
+      for (const w of res.warnings) {
+        console.warn(`⚠️ ${w}`);
+      }
+    }
     return;
   }
 
@@ -232,7 +238,7 @@ async function main() {
 
     const keepMerged =
       flags['keep-merged'] !== undefined
-        ? Math.max(0, Math.floor(Number(flags['keep-merged']) || 0))
+        ? parseNonNegativeIntStrict(flags['keep-merged'], '--keep-merged')
         : DEFAULT_KEEP_MERGED;
     const res = applyDeltaMerge({
       pocketDir,
@@ -250,7 +256,7 @@ async function main() {
     const pocketDir = String(flags.pocket || '').trim();
     if (!pocketDir) throw new Error('请通过 --pocket <U盘目录> 指定随身包路径');
     const keep =
-      flags.keep !== undefined ? Math.max(0, Math.floor(Number(flags.keep) || 0)) : 0;
+      flags.keep !== undefined ? parseNonNegativeIntStrict(flags.keep, '--keep') : 0;
     const res = pruneMergedDeltas(pocketDir, { keep });
     console.log(JSON.stringify(res, null, 2));
     return;

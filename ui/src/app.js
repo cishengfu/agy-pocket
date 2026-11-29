@@ -32,6 +32,7 @@ const state = {
   withRuntime: true,
   useGhToken: true,
   passphraseMismatch: false,
+  vaultCorruptedMessage: '',
   permissionError: null,
   syncResult: null,
   verifyResult: null,
@@ -52,9 +53,13 @@ const state = {
   toastTimer: null,
   hydrated: false,
   fallbackTimer: null,
+  statusSeq: 0,
+  syncSeq: 0,
+  verifySeq: 0,
+  previewSeq: 0,
 };
 
-const app = new App({ name: 'agy-pocket-panel', version: '0.3.0' }, {});
+const app = new App({ name: 'agy-pocket-panel', version: '0.3.1' }, {});
 
 function escapeHtml(raw) {
   return String(raw ?? '')
@@ -139,12 +144,35 @@ async function callAppTool(name, args = {}) {
   return extractPayload(res);
 }
 
+function switchSelectedDestDir(nextDir) {
+  state.selectedDestDir = nextDir || '';
+  state.syncResult = null;
+  state.verifyResult = null;
+  state.deltaPreview = null;
+  state.deltaMergeResult = null;
+  state.passphraseMismatch = false;
+  state.vaultCorruptedMessage = '';
+  state.permissionError = null;
+  state.syncSeq += 1;
+  state.verifySeq += 1;
+  state.previewSeq += 1;
+  state.syncing = false;
+  state.verifying = false;
+  state.previewingDeltas = false;
+}
+
 function applyStatus(status) {
   if (!status || typeof status !== 'object') return;
+  const prevDir = state.selectedDestDir;
+  const nextDir = status.selectedDestDir || '';
+  if (prevDir && nextDir && prevDir.toLowerCase() !== nextDir.toLowerCase()) {
+    switchSelectedDestDir(nextDir);
+  } else {
+    state.selectedDestDir = nextDir;
+  }
   state.status = status;
   state.loading = false;
   state.error = '';
-  state.selectedDestDir = status.selectedDestDir || '';
   state.withRuntime = status.uiState?.withRuntime !== false;
   state.useGhToken = status.uiState?.useGhToken !== false;
   if (status.selectedDestDir && !state.customDestInput) {
@@ -153,6 +181,7 @@ function applyStatus(status) {
 }
 
 async function refreshStatus(destDirOverride, force = false) {
+  const seq = ++state.statusSeq;
   state.loading = true;
   state.error = '';
   render();
@@ -163,22 +192,29 @@ async function refreshStatus(destDirOverride, force = false) {
       ...(force ? { force: true } : {}),
     };
     const status = await callAppTool('pocket_ui_status', args);
+    if (seq !== state.statusSeq) return;
     applyStatus(status);
   } catch (err) {
+    if (seq !== state.statusSeq) return;
     state.error = err?.message || '扫描 U 盘状态失败';
   } finally {
-    state.loading = false;
-    render();
+    if (seq === state.statusSeq) {
+      state.loading = false;
+      render();
+    }
   }
 }
 
 async function runSync(allowPassphraseChange = false) {
-  if (!state.selectedDestDir) {
+  const targetDir = state.selectedDestDir;
+  if (!targetDir) {
     showToast('请先插入 U 盘或指定目标目录');
     return;
   }
+  const seq = ++state.syncSeq;
   state.syncing = true;
   state.passphraseMismatch = false;
+  state.vaultCorruptedMessage = '';
   state.permissionError = null;
   state.syncResult = null;
   render();
@@ -189,7 +225,7 @@ async function runSync(allowPassphraseChange = false) {
       (state.status?.hasSavedPassphrase || state.status?.hasSessionPassphrase);
 
     const payload = await callAppTool('pocket_ui_sync', {
-      destDir: state.selectedDestDir,
+      destDir: targetDir,
       ...(useSaved ? {} : { passphrase: state.passphraseInput }),
       rememberPassphrase: state.rememberPassphrase,
       withRuntime: state.withRuntime,
@@ -197,10 +233,15 @@ async function runSync(allowPassphraseChange = false) {
       allowPassphraseChange,
     });
 
+    if (seq !== state.syncSeq || state.selectedDestDir !== targetDir) return;
+
     if (payload && payload.ok === false) {
       if (payload.code === 'PASSPHRASE_MISMATCH') {
         state.passphraseMismatch = true;
         showToast('主口令与 U 盘已有保险箱不一致');
+      } else if (payload.code === 'VAULT_CORRUPTED') {
+        state.vaultCorruptedMessage = payload.message || 'U 盘现有保险箱损坏或无法验证';
+        showToast('旧保险箱损坏或无法验证，已暂停覆盖');
       } else if (payload.code === 'PASSPHRASE_REQUIRED') {
         state.forceManualPassphrase = true;
         showToast('请先输入主口令');
@@ -219,54 +260,70 @@ async function runSync(allowPassphraseChange = false) {
     if (payload?.status) {
       applyStatus(payload.status);
     } else {
-      await refreshStatus(state.selectedDestDir);
+      await refreshStatus(targetDir);
     }
     showToast('U 盘加密备份已同步完成');
   } catch (err) {
+    if (seq !== state.syncSeq || state.selectedDestDir !== targetDir) return;
     showToast(err?.message || '更新 U 盘失败');
   } finally {
-    state.syncing = false;
-    render();
+    if (seq === state.syncSeq) {
+      state.syncing = false;
+      render();
+    }
   }
 }
 
 async function runVerify() {
-  if (!state.selectedDestDir) {
+  const targetDir = state.selectedDestDir;
+  if (!targetDir) {
     showToast('请先选中一个随身包目录');
     return;
   }
+  const seq = ++state.verifySeq;
   state.verifying = true;
   state.verifyResult = null;
   render();
   try {
     const res = await callAppTool('pocket_ui_verify', {
-      destDir: state.selectedDestDir,
+      destDir: targetDir,
       ...(state.verifyPassphraseInput ? { passphrase: state.verifyPassphraseInput } : {}),
     });
+    if (seq !== state.verifySeq || state.selectedDestDir !== targetDir) return;
     state.verifyResult = res;
-    showToast('验包通过，全部文件校验正常');
+    if (res?.failedDeltaCount > 0) {
+      showToast(`主快照通过，但有 ${res.failedDeltaCount} 份增量解密失败`);
+    } else {
+      showToast('验包通过，全部文件校验正常');
+    }
   } catch (err) {
+    if (seq !== state.verifySeq || state.selectedDestDir !== targetDir) return;
     state.verifyResult = { ok: false, error: err?.message || '验包失败' };
     showToast(err?.message || '验包失败');
   } finally {
-    state.verifying = false;
-    render();
+    if (seq === state.verifySeq) {
+      state.verifying = false;
+      render();
+    }
   }
 }
 
 async function runDeltaPreview() {
-  if (!state.selectedDestDir) {
+  const targetDir = state.selectedDestDir;
+  if (!targetDir) {
     showToast('请先选中一个随身包目录');
     return;
   }
+  const seq = ++state.previewSeq;
   state.previewingDeltas = true;
   state.deltaMergeResult = null;
   render();
   try {
     const res = await callAppTool('pocket_ui_preview_deltas', {
-      destDir: state.selectedDestDir,
+      destDir: targetDir,
       ...(state.verifyPassphraseInput ? { passphrase: state.verifyPassphraseInput } : {}),
     });
+    if (seq !== state.previewSeq || state.selectedDestDir !== targetDir) return;
     if (res && res.ok === false) {
       if (res.code === 'PASSPHRASE_REQUIRED') {
         showToast('请先在上方输入框填入主口令');
@@ -284,11 +341,14 @@ async function runDeltaPreview() {
       showToast(`预览完成：新增 ${s.totalAdd || 0}、更新 ${s.totalUpdate || 0}、跳过 ${s.totalSkip || 0}`);
     }
   } catch (err) {
+    if (seq !== state.previewSeq || state.selectedDestDir !== targetDir) return;
     state.deltaPreview = { ok: false, message: err?.message || '差异预览失败' };
     showToast(err?.message || '差异预览失败');
   } finally {
-    state.previewingDeltas = false;
-    render();
+    if (seq === state.previewSeq) {
+      state.previewingDeltas = false;
+      render();
+    }
   }
 }
 
@@ -468,7 +528,7 @@ function renderBanners(st) {
     const blockedPath = st.selectedPocket?.writeCheck?.blockedPath;
     banners.push(`
       <div class="banner banner-danger" style="flex-direction:column;align-items:stretch;">
-        <div><strong>🔒 检测到 U 盘目录普通权限只读（NTFS ACL 限制）</strong>：该目录先前由管理员权限创建，导致当前客户端普通权限无法覆盖更新${blockedPath ? `（受阻路径：<span class="mono">${escapeHtml(blockedPath)}</span>）` : ''}。在「管理员 PowerShell / CMD」执行一次下方命令即可永久放开读写（到他人电脑借机也会更顺畅）：</div>
+        <div><strong>🔒 检测到 U 盘目录普通权限只读（NTFS ACL 限制）</strong>：该目录先前由管理员权限创建，导致当前客户端普通权限无法覆盖更新${blockedPath ? `（受阻路径：<span class="mono">${escapeHtml(blockedPath)}</span>）` : ''}。请以「管理员 PowerShell」执行一次下方命令永久放开读写（到他人电脑借机也会更顺畅）：</div>
         <div class="input-row" style="margin-top:4px;">
           <input class="input mono" readonly value="${escapeHtml(fixCmd)}" />
           <button class="btn btn-sm" data-action="copy-fix-cmd" data-cmd="${escapeHtml(fixCmd)}">复制修复命令</button>
@@ -610,7 +670,12 @@ function renderSyncTab(st) {
         <div><strong>⚠️ 主口令与 U 盘旧保险箱不匹配</strong>：请先核对是否输错；如果确定要换新口令，可点右侧强制重加密覆盖。</div>
         <button class="btn btn-sm btn-danger" data-action="force-sync-new-pass">确认使用新口令覆盖</button>
       </div>`
-    : '';
+    : state.vaultCorruptedMessage
+      ? `<div class="banner banner-danger" style="margin-top:8px;">
+          <div><strong>⚠️ U 盘旧保险箱异常</strong>：${escapeHtml(state.vaultCorruptedMessage)}</div>
+          <button class="btn btn-sm btn-danger" data-action="force-sync-new-pass">确认使用新口令覆盖</button>
+        </div>`
+      : '';
 
   const syncSuccessCard = state.syncResult?.ok
     ? `<div class="banner banner-ok" style="margin-top:10px;">
@@ -813,13 +878,17 @@ function renderVerifyTab(st) {
         <button class="btn btn-primary" data-action="verify" ${state.verifying || !pocket?.hasVault ? 'disabled' : ''}>${state.verifying ? '校验中...' : '开始验包'}</button>
       </div>
       ${
-        v && v.ok === false
+        v && v.ok === false && !v.vaultOk
           ? `<div class="banner banner-danger"><div>❌ 验包失败：${escapeHtml(v.error)}</div></div>`
           : ''
       }
       ${
-        v && v.ok
-          ? `<div class="banner banner-ok"><div>✅ 验包通过：全部 ${v.entryCount} 个文件 SHA-256 完整，口令正确！</div></div>
+        v && v.vaultOk
+          ? `${
+              v.failedDeltaCount > 0
+                ? `<div class="banner banner-warn"><div>⚠️ 主快照通过（${v.entryCount} 个文件 SHA-256 完整），但有 ${v.failedDeltaCount} 份借机增量解密失败！</div></div>`
+                : `<div class="banner banner-ok"><div>✅ 验包通过：全部 ${v.entryCount} 个文件 SHA-256 完整，口令正确！</div></div>`
+            }
              <div class="kv-grid">
                <div class="kv-box"><div class="kv-label">打包时间</div><div class="kv-val">${escapeHtml(formatTimeAgo(v.packedAt))}</div></div>
                <div class="kv-box"><div class="kv-label">来源主机</div><div class="kv-val">${escapeHtml(v.sourceHost || '—')}</div></div>
@@ -957,13 +1026,7 @@ function bindEvents() {
     } else if (action === 'refresh') {
       refreshStatus(undefined, true);
     } else if (action === 'select-drive') {
-      state.selectedDestDir = btn.dataset.dir || '';
-      state.syncResult = null;
-      state.verifyResult = null;
-      state.deltaPreview = null;
-      state.deltaMergeResult = null;
-      state.passphraseMismatch = false;
-      state.permissionError = null;
+      switchSelectedDestDir(btn.dataset.dir || '');
       refreshStatus(state.selectedDestDir);
     } else if (action === 'copy-fix-cmd') {
       copyTextSafe(btn.dataset.cmd || '');
@@ -976,7 +1039,7 @@ function bindEvents() {
         showToast('请输入有效目录路径');
         return;
       }
-      state.selectedDestDir = val;
+      switchSelectedDestDir(val);
       refreshStatus(val);
     } else if (action === 'toggle-pass-vis') {
       state.showPassphraseText = !state.showPassphraseText;
@@ -1024,7 +1087,10 @@ async function bootstrap() {
       state.activeTab = args.tab;
     }
     if (typeof args.destDir === 'string' && args.destDir.trim()) {
-      state.selectedDestDir = args.destDir.trim();
+      const nextInputDir = args.destDir.trim();
+      if (nextInputDir.toLowerCase() !== (state.selectedDestDir || '').toLowerCase()) {
+        switchSelectedDestDir(nextInputDir);
+      }
     }
     render();
   };
