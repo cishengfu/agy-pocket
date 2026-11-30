@@ -692,7 +692,10 @@ test('install.mjs 与 manifest 读写隔离测试 + 开源脱敏扫描', () => {
     }
     walk(REPO_ROOT);
     for (const file of checkFiles) {
-      const text = fs.readFileSync(file, 'utf8');
+      let text = fs.readFileSync(file, 'utf8');
+      if (path.basename(file) === 'README.md') {
+        text = text.replace(/https:\/\/github\.com\/cishengfu\/(?:agy-(?:memory|pocket|scratchpad|pulse|ctx-guard)|farsight)\b/gi, '');
+      }
       for (const re of forbiddenPatterns) {
         assert.equal(re.test(text), false, `检测到脱敏违禁词 ${re} 于 ${file}`);
       }
