@@ -93,6 +93,15 @@ E:\AGY-Pocket\
 
 ## 🐱 哈基开源插件家族与联动
 
+<div align="center">
+  <a href="https://github.com/cishengfu/haji-agy-family">
+    <img src="https://raw.githubusercontent.com/cishengfu/haji-agy-family/main/showcase/haji-family-showcase.gif" alt="哈基家族 Antigravity 开源六件套全家福宣传动图" width="760" />
+  </a>
+  <p>
+    🎬 <a href="https://github.com/cishengfu/haji-agy-family">查看哈基家族主页、1080p 高清宣传片（MP4）与统一 DESIGN.md 设计规范 →</a>
+  </p>
+</div>
+
 六款插件全部采用「毛绒简笔白猫」视觉与独立数据目录，**零侵入可单独安装**，组合使用时按需自动联动：
 
 | 插件 | 仓库 | 核心定位 | 家族联动亮点 |
