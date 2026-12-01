@@ -1,6 +1,6 @@
 {
   "name": "agy-pocket",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "type": "module",
   "private": true,
   "description": "随身哈基米（AGY Pocket）：Google Antigravity 零依赖 U 盘随身转生与借机清痕还原引擎（含侧边栏控制面板）",
