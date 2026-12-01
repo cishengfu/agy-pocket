@@ -3004,3 +3004,229 @@ test('借机自动探测插件 .agy-* 目录防漏清痕，且 guest-delta 绝�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('审计回归1: restoreHostAndClean 拒绝越界 session.backupFile 防路径穿越删除', () => {
+  const dir = makeTempDir('pocket-audit-backupfile-');
+  try {
+    const main = buildSimulatedMainHost(path.join(dir, 'main'));
+    const pocketDir = path.join(dir, 'pocket');
+    const passphrase = 'pass-audit-1';
+    packPocket({ manifest: createDefaultManifest(), passphrase, destDir: pocketDir, includeRuntime: true, env: main.env });
+
+    const friendHome = path.join(dir, 'friend-home');
+    fs.mkdirSync(friendHome, { recursive: true });
+    const friendEnv = {
+      homeDir: friendHome,
+      localAppData: path.join(dir, 'friend-local'),
+      appData: path.join(dir, 'friend-roaming'),
+      nodeExe: '',
+      hostName: 'FRIEND-PC',
+      userName: 'friend',
+    };
+    descendPocket({ pocketDir, passphrase, mode: 'guest', source: 'offline', env: friendEnv });
+
+    const activePath = getActiveSessionPath(pocketDir);
+    const session = JSON.parse(fs.readFileSync(activePath, 'utf8'));
+    const sentinel = path.join(pocketDir, 'vault', 'snapshot.agyp.enc');
+    assert.equal(fs.existsSync(sentinel), true);
+    session.backupFile = '../vault/snapshot.agyp.enc';
+    fs.writeFileSync(activePath, JSON.stringify(session, null, 2), 'utf8');
+
+    assert.throws(
+      () => restoreHostAndClean({ pocketDir, passphrase, env: friendEnv }),
+      /非法的宿主备份文件名|宿主备份路径越界/
+    );
+    assert.equal(fs.existsSync(sentinel), true, '越界路径绝不能被读取或删除');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('审计回归2: restoreHostAndClean 优先采信加密校验的 unpacked.meta.extraDataDirs，不受明文 session 篡改越权删除', () => {
+  const dir = makeTempDir('pocket-audit-extradirs-');
+  try {
+    const main = buildSimulatedMainHost(path.join(dir, 'main'));
+    const pocketDir = path.join(dir, 'pocket');
+    const passphrase = 'pass-audit-2';
+    packPocket({ manifest: createDefaultManifest(), passphrase, destDir: pocketDir, includeRuntime: true, env: main.env });
+
+    const friendHome = path.join(dir, 'friend-home');
+    const untouchedDir = path.join(friendHome, '.host-private-untouched');
+    fs.mkdirSync(untouchedDir, { recursive: true });
+    fs.writeFileSync(path.join(untouchedDir, 'keep.txt'), 'DO_NOT_DELETE', 'utf8');
+
+    const friendEnv = {
+      homeDir: friendHome,
+      localAppData: path.join(dir, 'friend-local'),
+      appData: path.join(dir, 'friend-roaming'),
+      nodeExe: '',
+      hostName: 'FRIEND-PC',
+      userName: 'friend',
+    };
+    descendPocket({ pocketDir, passphrase, mode: 'guest', source: 'offline', env: friendEnv });
+
+    const activePath = getActiveSessionPath(pocketDir);
+    const session = JSON.parse(fs.readFileSync(activePath, 'utf8'));
+    session.extraDataDirs = [
+      ...(session.extraDataDirs || []),
+      { id: 'injected', dirName: '.host-private-untouched', hadDir: false },
+    ];
+    fs.writeFileSync(activePath, JSON.stringify(session, null, 2), 'utf8');
+
+    const res = restoreHostAndClean({ pocketDir, passphrase, env: friendEnv });
+    assert.equal(res.ok, true);
+    assert.equal(fs.readFileSync(path.join(untouchedDir, 'keep.txt'), 'utf8'), 'DO_NOT_DELETE');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('审计回归3: normalizeManifest 与 descendPocket 均拦截越界 localization.dirName', () => {
+  assert.throws(
+    () => normalizeManifest({ capture: { localization: { enabled: true, dirName: '../../evil' } } }),
+    /localization\.dirName 包含非法目录名/
+  );
+
+  const dir = makeTempDir('pocket-audit-locdir-');
+  try {
+    const main = buildSimulatedMainHost(path.join(dir, 'main'));
+    const pocketDir = path.join(dir, 'pocket');
+    const passphrase = 'pass-audit-3';
+    packPocket({ manifest: createDefaultManifest(), passphrase, destDir: pocketDir, includeRuntime: true, env: main.env });
+
+    // 手工污染目标机清单（模拟被篡改清单传入永久换机路径）
+    const targetHome = path.join(dir, 'target-home');
+    const targetLocal = path.join(dir, 'target-local');
+    fs.mkdirSync(targetHome, { recursive: true });
+    fs.mkdirSync(targetLocal, { recursive: true });
+    const targetEnv = {
+      homeDir: targetHome,
+      localAppData: targetLocal,
+      appData: path.join(dir, 'target-roaming'),
+      nodeExe: '',
+      hostName: 'NEW-PC',
+      userName: 'newuser',
+    };
+
+    const badManifest = createDefaultManifest();
+    badManifest.capture.localization.enabled = true;
+    badManifest.capture.localization.dirName = '../escape';
+    // 直接通过 vault 里的 manifest.json 或降临参数难以注入非法 dirName（packPocket 会先规范化），
+    // 验证 normalizeManifest 已拦截且显式污染的清单文件亦在 readManifest 时被拦截：
+    const cfgDir = path.join(targetHome, '.agy-pocket');
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.writeFileSync(path.join(cfgDir, 'manifest.json'), JSON.stringify(badManifest), 'utf8');
+    assert.throws(() => readManifest(targetEnv), /localization\.dirName 包含非法目录名/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('审计回归4: restoreHostAndClean 安全清理 status=preparing 残锁解除死锁', () => {
+  const dir = makeTempDir('pocket-audit-preparing-');
+  try {
+    const pocketDir = path.join(dir, 'pocket');
+    const friendHome = path.join(dir, 'friend-home');
+    fs.mkdirSync(pocketDir, { recursive: true });
+    fs.mkdirSync(friendHome, { recursive: true });
+    const friendEnv = {
+      homeDir: friendHome,
+      localAppData: path.join(dir, 'friend-local'),
+      appData: path.join(dir, 'friend-roaming'),
+      nodeExe: '',
+      hostName: 'FRIEND-PC',
+      userName: 'friend',
+    };
+
+    const lockPath = getGuestLockPath(friendEnv);
+    const activePath = getActiveSessionPath(pocketDir);
+    fs.mkdirSync(path.dirname(activePath), { recursive: true });
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        schemaVersion: 2,
+        status: 'preparing',
+        sessionId: 'sess-prep-1',
+        hostName: 'FRIEND-PC',
+        userName: 'friend',
+        homeDir: friendHome,
+        backupFile: 'host-FRIEND-PC-20261201-sess-p.agyp.enc',
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      activePath,
+      JSON.stringify({
+        schemaVersion: 2,
+        status: 'preparing',
+        mode: 'guest',
+        sessionId: 'sess-prep-1',
+        hostName: 'FRIEND-PC',
+        userName: 'friend',
+        homeDir: friendHome,
+        backupFile: 'host-FRIEND-PC-20261201-sess-p.agyp.enc',
+      }),
+      'utf8'
+    );
+
+    const res = restoreHostAndClean({ pocketDir, env: friendEnv });
+    assert.equal(res.ok, true);
+    assert.equal(res.recoveredPreparing, true);
+    assert.equal(fs.existsSync(lockPath), false);
+    assert.equal(fs.existsSync(activePath), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('审计回归5: deployPocket 在线拉取失败时 finally 清理异常绝不吞掉原始报错', () => {
+  const dir = makeTempDir('pocket-audit-finally-');
+  try {
+    const main = buildSimulatedMainHost(path.join(dir, 'main'));
+    const manifest = normalizeManifest({
+      repos: {
+        memoryData: { repo: 'https://github.com/example/private-mem.git', branch: 'main' },
+      },
+    });
+    const pocketDir = path.join(dir, 'pocket');
+    const passphrase = 'pass-audit-5';
+    packPocket({
+      manifest,
+      secrets: { githubToken: 'ghp_test_token_123456' },
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: true,
+      env: main.env,
+    });
+
+    const friendHome = path.join(dir, 'friend-home');
+    fs.mkdirSync(friendHome, { recursive: true });
+    const friendEnv = {
+      homeDir: friendHome,
+      localAppData: path.join(dir, 'friend-local'),
+      appData: path.join(dir, 'friend-roaming'),
+      nodeExe: '',
+      hostName: 'FRIEND-PC',
+      userName: 'friend',
+    };
+
+    assert.throws(
+      () =>
+        descendPocket({
+          pocketDir,
+          passphrase,
+          mode: 'guest',
+          source: 'online',
+          env: friendEnv,
+          gitRunner: () => {
+            // 故意让 active-session.json 损坏，使 finally 中的 releaseGuestStaging 抛 SyntaxError
+            fs.writeFileSync(getActiveSessionPath(pocketDir), '{corrupt-json', 'utf8');
+            return { ok: false, stderr: 'auth_failed_sentinel' };
+          },
+        }),
+      /强制在线拉取记忆失败/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
