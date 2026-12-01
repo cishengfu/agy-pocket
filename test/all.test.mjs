@@ -11,7 +11,7 @@ import {
   packEntriesToBuffer,
   unpackBufferToEntries,
 } from '../lib/bundle.mjs';
-import { discoverLocalProfile, packPocket, scanNoPlaintextSecrets } from '../lib/collector.mjs';
+import { commitVaultArtifacts, discoverLocalProfile, packPocket, scanNoPlaintextSecrets } from '../lib/collector.mjs';
 import {
   decryptBuffer,
   decryptBufferWithRawKey,
@@ -26,6 +26,7 @@ import {
   parseNonNegativeIntStrict,
   planDeltaMerge,
   pruneMergedDeltas,
+  withMemoryLock,
 } from '../lib/delta-merge.mjs';
 import {
   getActiveSessionPath,
@@ -3366,6 +3367,115 @@ test('L3 随身边界: U盘快照强排 journal/works，借机清痕仅带回 jo
     });
     assert.equal(previewDup.summary.journalAdd, 0);
     assert.equal(previewDup.summary.totalSkip >= 1, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('审计回归: commitVaultArtifacts .commit.lock 过期自愈与非空/软链保护', () => {
+  const dir = makeTempDir('agyp-commit-lock-');
+  try {
+    const vaultDir = path.join(dir, 'vault');
+    fs.mkdirSync(vaultDir, { recursive: true });
+    const lockPath = path.join(vaultDir, '.commit.lock');
+
+    // 1. 超过阈值的空 .commit.lock 自动自愈并完成成套提交
+    fs.mkdirSync(lockPath);
+    const twoMinAgo = new Date(Date.now() - 120_000);
+    fs.utimesSync(lockPath, twoMinAgo, twoMinAgo);
+    const res = commitVaultArtifacts({
+      vaultDir,
+      encryptedSnapshot: Buffer.from('snap-v1'),
+      vaultEnvelope: { v: 1 },
+      pocketMeta: { updatedAt: '2026-12-01' },
+      commitLockStaleMs: 30_000,
+    });
+    assert.equal(res.metaUpdated, true);
+    assert.equal(fs.existsSync(lockPath), false);
+    assert.equal(fs.readFileSync(path.join(vaultDir, 'snapshot.agyp.enc'), 'utf8'), 'snap-v1');
+
+    // 2. 新建未过期的 .commit.lock 仍触发 VAULT_BUSY
+    fs.mkdirSync(lockPath);
+    assert.throws(
+      () =>
+        commitVaultArtifacts({
+          vaultDir,
+          encryptedSnapshot: Buffer.from('snap-v2'),
+          vaultEnvelope: { v: 2 },
+          pocketMeta: { updatedAt: '2026-12-01' },
+          commitLockStaleMs: 60_000,
+        }),
+      (err) => err?.code === 'VAULT_BUSY'
+    );
+
+    // 3. 即使已过期但目录非空，绝不递归误删（仍报 VAULT_BUSY 且内部文件保留）
+    const sentinelFile = path.join(lockPath, 'keep.txt');
+    fs.writeFileSync(sentinelFile, 'keep', 'utf8');
+    fs.utimesSync(lockPath, twoMinAgo, twoMinAgo);
+    assert.throws(
+      () =>
+        commitVaultArtifacts({
+          vaultDir,
+          encryptedSnapshot: Buffer.from('snap-v3'),
+          vaultEnvelope: { v: 3 },
+          pocketMeta: { updatedAt: '2026-12-01' },
+          commitLockStaleMs: 30_000,
+        }),
+      (err) => err?.code === 'VAULT_BUSY'
+    );
+    assert.equal(fs.existsSync(sentinelFile), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('审计回归: withMemoryLock 持续占用按超时退出不死循环 & L3 路径边界校验', () => {
+  const dir = makeTempDir('agyp-memlock-l3-');
+  try {
+    const memDir = path.join(dir, 'memory');
+    fs.mkdirSync(memDir, { recursive: true });
+    const lockDir = path.join(memDir, '.agy-memory.lock');
+    fs.mkdirSync(lockDir);
+
+    const start = Date.now();
+    assert.throws(
+      () => withMemoryLock(memDir, () => {}, { timeoutMs: 80, staleMs: 60_000 }),
+      /获取记忆账本写锁超时/
+    );
+    assert.equal(Date.now() - start < 2000, true);
+    fs.rmSync(lockDir, { recursive: true, force: true });
+
+    // 验证相对路径 l3Dir 回退默认 memoryDir，且含保留设备名 CON 的 journal 分片被忽略
+    const pocketDir = path.join(dir, 'pocket');
+    const vaultDir = path.join(pocketDir, 'vault');
+    fs.mkdirSync(vaultDir, { recursive: true });
+    const pass = 'Pass#AuditL3';
+    const deltaBuf = packEntriesToBuffer(
+      [
+        {
+          relPath: 'memory/journal/CON/2026-12-01.jsonl',
+          data: Buffer.from(JSON.stringify({ ts: '2026-12-01T10:00:00', convId: 'c1', stepIndex: 1, role: 'user', text: 'bad' }) + '\n', 'utf8'),
+        },
+        {
+          relPath: 'memory/journal/good-dev/2026-12-01.jsonl',
+          data: Buffer.from(JSON.stringify({ ts: '2026-12-01T10:00:00', convId: 'c2', stepIndex: 1, role: 'user', text: 'good' }) + '\n', 'utf8'),
+        },
+      ],
+      { kind: 'guest-delta', capturedAt: '2026-12-01T10:05:00' }
+    );
+    fs.writeFileSync(path.join(vaultDir, 'guest-delta-20261201-100500.agyp.enc'), encryptBuffer(deltaBuf, pass));
+
+    const env = { homeDir: dir, localAppData: dir, appData: dir, hostName: 'MAIN', userName: 'u', platform: 'win32' };
+    fs.mkdirSync(path.join(dir, '.agy-memory'), { recursive: true });
+    const mergeRes = applyDeltaMerge({
+      pocketDir,
+      passphrase: pass,
+      env,
+      l3Dir: 'relative/should-ignore',
+    });
+    assert.equal(mergeRes.summary.journalAdd, 1);
+    assert.equal(fs.existsSync(path.join(dir, '.agy-memory', 'journal', 'good-dev', '2026-12-01.jsonl')), true);
+    assert.equal(fs.existsSync(path.join(dir, '.agy-memory', 'journal', 'CON')), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
