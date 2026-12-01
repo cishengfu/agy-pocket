@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "pluginRoot": ".",
+  "categories": ["productivity", "security"],
+  "tags": ["antigravity", "portable", "backup", "aes-256-gcm", "mcp-app"],
+  "platforms": ["win32", "darwin", "linux"],
+  "releaseAsset": "agy-pocket.tar.gz"
+}

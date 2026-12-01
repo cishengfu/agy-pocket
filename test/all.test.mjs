@@ -68,7 +68,7 @@ import {
   replaceDirWithBackup,
   resolveGitBinary,
 } from '../lib/rebirth.mjs';
-import { installPlugin } from '../scripts/install.mjs';
+import { installPlugin, resolveNodeRuntime } from '../scripts/install.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -693,8 +693,14 @@ test('install.mjs 与 manifest 读写隔离测试 + 开源脱敏扫描', () => {
     walk(REPO_ROOT);
     for (const file of checkFiles) {
       let text = fs.readFileSync(file, 'utf8');
-      if (path.basename(file) === 'README.md') {
+      const base = path.basename(file);
+      if (base === 'README.md' || base === 'INSTALL_AGENT.md' || base === 'plugin.json') {
         text = text.replace(/https:\/\/github\.com\/cishengfu\/(?:agy-(?:memory|pocket|scratchpad|pulse|ctx-guard)|farsight)\b/gi, '');
+      }
+      if (base === 'plugin.json') {
+        text = text
+          .replace('"name": "cishengfu"', '"name": "author"')
+          .replace('"url": "https://github.com/cishengfu"', '"url": "https://github.com/author"');
       }
       for (const re of forbiddenPatterns) {
         assert.equal(re.test(text), false, `检测到脱敏违禁词 ${re} 于 ${file}`);
@@ -2761,4 +2767,13 @@ test('清痕保留替换暂存根的目录链接和宿主文件', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('install: resolveNodeRuntime 在 agy-node 模式下透传 ELECTRON_RUN_AS_NODE=1', () => {
+  const normal = resolveNodeRuntime({}, '/usr/bin/node');
+  assert.deepEqual(normal, { mcpCommand: '/usr/bin/node', mcpEnvExtra: {} });
+
+  const agyMode = resolveNodeRuntime({ ELECTRON_RUN_AS_NODE: '1' }, 'C:\\Fake\\Antigravity.exe');
+  assert.equal(agyMode.mcpCommand, 'C:\\Fake\\Antigravity.exe');
+  assert.deepEqual(agyMode.mcpEnvExtra, { ELECTRON_RUN_AS_NODE: '1' });
 });

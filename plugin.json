@@ -1,13 +1,26 @@
 {
   "name": "agy-pocket",
   "displayName": "随身哈基米 · AGY Pocket",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "logo": "assets/logo.png",
-  "description": "随身哈基米（AGY Pocket）：Google Antigravity 零依赖 U 盘随身转生与沙箱清痕套件。内置可视化侧边栏控制中心（自动探测 U 盘、对比本机改动、Windows DPAPI 安全记住口令、一键加密同步、出门前只读验包、借机增量一键合并归巢与历史归档轮转清理、资产清单可视化开关），支持单口令 AES-256-GCM 加密保险箱、永久换机全量恢复与借机零残留清痕还原。",
+  "author": {
+    "name": "cishengfu",
+    "url": "https://github.com/cishengfu"
+  },
+  "homepage": "https://github.com/cishengfu/agy-pocket",
+  "repository": "https://github.com/cishengfu/agy-pocket",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "portable",
+    "backup",
+    "aes-256-gcm",
+    "mcp-app"
+  ],
+  "description": "随身哈基米（AGY Pocket）：Google Antigravity 零依赖 U 盘随身转生与沙箱清痕套件。内置可视化侧边栏控制中心，支持单口令 AES-256-GCM 加密保险箱、Windows DPAPI 安全记口令、出门验包、借机增量归巢合并与借机零残留清痕还原。",
   "suggestedPrompts": [
     "打开随身哈基米侧边栏控制面板，检测 U 盘状态",
     "查看当前 U 盘随身包与借机锁定状态（pocket_status）",
-    "帮我初始化 ~/.agy-pocket/manifest.json 并盘点当前可打包的插件与设置",
-    "用隔离临时目录演练一次借机降临与一键清痕还原"
+    "帮我初始化 ~/.agy-pocket/manifest.json 并盘点当前可打包的插件与设置"
   ]
 }

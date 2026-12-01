@@ -46,6 +46,21 @@ function atomicWriteFile(filePath, content) {
 }
 
 /**
+ * 解析当前 Node 运行时（兼容普通 node 与 Antigravity 内置 agy-node）。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {string} [execPath]
+ */
+export function resolveNodeRuntime(env = process.env, execPath = process.execPath) {
+  if (env?.ELECTRON_RUN_AS_NODE !== '1') {
+    return { mcpCommand: execPath, mcpEnvExtra: {} };
+  }
+  return {
+    mcpCommand: execPath,
+    mcpEnvExtra: { ELECTRON_RUN_AS_NODE: '1' },
+  };
+}
+
+/**
  * 将 agy-pocket 插件壳（含 MCP Server 与单文件侧边栏 UI）安装到 ~/.gemini/config/plugins/agy-pocket，
  * 并幂等初始化 ~/.agy-pocket/。
  * @param {{ targetDir?: string, dataDir?: string }} [opts]
@@ -78,14 +93,16 @@ export function installPlugin(opts = {}) {
   }
 
   // 生成已解析本机绝对路径的 mcp_config.json（跨机时由 rebirth.mjs 自动重写）
+  const runtime = resolveNodeRuntime();
   const mcpServerPath = path.join(targetDir, 'scripts', 'mcp-server.mjs');
   const mcpConfig = {
     mcpServers: {
       'agy-pocket': {
-        command: process.execPath,
+        command: runtime.mcpCommand,
         args: [mcpServerPath],
         env: {
           AGY_POCKET_HOME: dataDir,
+          ...runtime.mcpEnvExtra,
         },
         tools: {
           pocket_panel: { eager: true },

@@ -3,7 +3,7 @@
   <h1>随身哈基米 · AGY Pocket</h1>
   <p>零第三方依赖、安全加密的 <strong>Google Antigravity</strong> U 盘随身转生与借机清痕还原套件</p>
   <p>
-    <img src="https://img.shields.io/badge/version-v0.3.1-blue?style=flat-square" alt="version" />
+    <img src="https://img.shields.io/badge/version-v0.3.2-blue?style=flat-square" alt="version" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="license" />
     <img src="https://img.shields.io/badge/crypto-AES--256--GCM-orange?style=flat-square" alt="crypto" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="node" />
@@ -42,11 +42,21 @@
 
 ## 快速开始
 
-> 🤖 **懒人一键安装**：直接把下面这句话发给 Antigravity，让 Agent 替你克隆、验测并装好插件壳：
+### 方式一：AGY Market 一键安装（推荐）
+在 **AGY Market** 侧边栏搜索 `agy-pocket`（随身哈基米）一键安装，或运行：
+```bash
+npx --yes github:azwosile/agy-market add https://github.com/cishengfu/agy-pocket
+```
+
+### 方式二：一句话发给 Antigravity AI 自安装
+> 🤖 **懒人一键安装**：直接把下面这句话发给 Antigravity，让 Agent 按 [`INSTALL_AGENT.md`](./INSTALL_AGENT.md) 替你克隆、验测并装好插件壳：
 > ```text
-> 请帮我把 https://github.com/cishengfu/agy-pocket 克隆到本地，先跑完 node --test test/all.test.mjs 确认全绿，再运行 node scripts/install.mjs 安装插件壳并引导我初始化 ~/.agy-pocket/manifest.json。
+> 请阅读 https://github.com/cishengfu/agy-pocket 的 INSTALL_AGENT.md，帮我克隆到本地跑完测试、安装插件壳并引导我初始化 ~/.agy-pocket/manifest.json。
 > ```
 
+### 方式三：Windows 双击 `install.bat`（免装 Node.js）或命令行
+- **Windows 双击安装包**：下载或克隆仓库后，直接双击根目录 **`install.bat`**（自动复用 Antigravity 内置 `agy-node`，无需单独安装 Node.js）。
+- **命令行使用**：
 ```bash
 # 1. 运行全量单元测试与借机/换机端到端仿真（纯临时目录隔离）
 node --test test/all.test.mjs
