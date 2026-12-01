@@ -3230,3 +3230,143 @@ test('审计回归5: deployPocket 在线拉取失败时 finally 清理异常绝�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('L3 随身边界: U盘快照强排 journal/works，借机清痕仅带回 journal/ 并归巢去重且绝不污染 Git', () => {
+  const dir = makeTempDir('pocket-l3-');
+  try {
+    const main = buildSimulatedMainHost(path.join(dir, 'main'));
+    const memDir = path.join(main.env.homeDir, '.agy-memory');
+    fs.mkdirSync(path.join(memDir, 'journal', 'main-dev'), { recursive: true });
+    fs.mkdirSync(path.join(memDir, 'works', 'main-dev'), { recursive: true });
+    fs.writeFileSync(
+      path.join(memDir, 'journal', 'main-dev', '2026-11-30.jsonl'),
+      JSON.stringify({ ts: '2026-11-30T10:00:00+08:00', stepIndex: 0, convId: 'c-old', role: 'user', text: '主力机旧日记' }) + '\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(memDir, 'works', 'main-dev', '2026-11-30.jsonl'),
+      JSON.stringify({ ts: '2026-11-30T10:00:05+08:00', stepIndex: 1, convId: 'c-old', type: 'GENERIC', content: '主力机旧事记' }) + '\n',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(memDir, 'l3-cursors.json'), '{"schemaVersion":1,"conversations":{}}\n', 'utf8');
+
+    // 故意传入不含 journal/works 的旧版 manifest，验证 collector 仍保底排除 L3
+    const legacyManifest = createDefaultManifest();
+    legacyManifest.excludes.memoryFiles = ['.git', 'state.json'];
+
+    const pocketDir = path.join(dir, 'pocket');
+    const passphrase = 'Pocket#L3Test2026';
+    packPocket({
+      manifest: legacyManifest,
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: main.env,
+    });
+
+    const snapPlain = decryptBuffer(
+      fs.readFileSync(path.join(pocketDir, 'vault', 'snapshot.agyp.enc')),
+      passphrase
+    );
+    const snapEntries = unpackBufferToEntries(snapPlain).entries.map((e) => e.relPath);
+    assert.equal(snapEntries.some((p) => p.startsWith('memory/journal/') || p.startsWith('memory/works/') || p === 'memory/l3-cursors.json'), false);
+
+    // 模拟借机降临 -> 在朋友电脑新产生 journal/ 与 works/ -> 清痕打包 guest-delta
+    const friendHome = path.join(dir, 'friend-home');
+    fs.mkdirSync(friendHome, { recursive: true });
+    const friendEnv = {
+      homeDir: friendHome,
+      localAppData: path.join(dir, 'friend-local'),
+      appData: path.join(dir, 'friend-roaming'),
+      nodeExe: process.execPath,
+      hostName: 'FRIEND-L3',
+      userName: 'friend',
+    };
+
+    descendPocket({
+      pocketDir,
+      passphrase,
+      mode: 'guest',
+      source: 'offline',
+      env: friendEnv,
+    });
+
+    const guestMemDir = path.join(friendHome, '.agy-memory');
+    fs.mkdirSync(path.join(guestMemDir, 'journal', 'guest-dev'), { recursive: true });
+    fs.mkdirSync(path.join(guestMemDir, 'works', 'guest-dev'), { recursive: true });
+    const guestJournalLine = JSON.stringify({
+      schemaVersion: 1,
+      ts: '2026-12-01T21:00:00+08:00',
+      stepIndex: 0,
+      convId: 'conv-guest-1',
+      workspace: 'travel',
+      deviceId: 'guest-dev',
+      role: 'user',
+      model: '',
+      text: '借机期间在朋友电脑写的原话灵感',
+    });
+    fs.writeFileSync(path.join(guestMemDir, 'journal', 'guest-dev', '2026-12-01.jsonl'), guestJournalLine + '\n', 'utf8');
+    fs.writeFileSync(
+      path.join(guestMemDir, 'works', 'guest-dev', '2026-12-01.jsonl'),
+      JSON.stringify({ type: 'GENERIC', content: '不应拖慢小U盘的works流水' }) + '\n',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(guestMemDir, 'l3-cursors.json'), '{"schemaVersion":1,"conversations":{}}\n', 'utf8');
+
+    const cleanRes = restoreHostAndClean({
+      pocketDir,
+      env: friendEnv,
+      passphrase,
+    });
+    assert.equal(cleanRes.ok, true);
+    assert.ok(cleanRes.deltaSavedPath);
+
+    const deltaPlain = decryptBuffer(fs.readFileSync(cleanRes.deltaSavedPath), passphrase);
+    const deltaPaths = unpackBufferToEntries(deltaPlain).entries.map((e) => e.relPath);
+    assert.equal(deltaPaths.includes('memory/journal/guest-dev/2026-12-01.jsonl'), true);
+    assert.equal(deltaPaths.some((p) => p.startsWith('memory/works/') || p === 'memory/l3-cursors.json'), false);
+
+    // 回到主力机：预览与合并归巢（且 gitPush 时绝不将 journal/ 传给 git add）
+    const preview = planDeltaMerge({
+      pocketDir,
+      passphrase,
+      env: main.env,
+    });
+    assert.equal(preview.summary.journalAdd, 1);
+    assert.equal(preview.previewItems.some((i) => i.kind === 'journal' && i.action === 'add'), true);
+
+    fs.mkdirSync(path.join(memDir, '.git'), { recursive: true });
+    const gitCalls = [];
+    const mergeRes = applyDeltaMerge({
+      pocketDir,
+      passphrase,
+      env: main.env,
+      gitPush: true,
+      gitRunner: (args) => {
+        gitCalls.push(args);
+        return { ok: true, stdout: '' };
+      },
+    });
+    assert.equal(mergeRes.ok, true);
+    assert.equal(mergeRes.summary.journalAdd, 1);
+
+    const mergedJournalPath = path.join(memDir, 'journal', 'guest-dev', '2026-12-01.jsonl');
+    assert.equal(fs.existsSync(mergedJournalPath), true);
+    assert.match(fs.readFileSync(mergedJournalPath, 'utf8'), /借机期间在朋友电脑写的原话灵感/);
+    assert.equal(gitCalls.some((args) => args.some((a) => a.includes('journal'))), false);
+
+    // 幂等去重：把归档的增量包拷回待处理区再预览，应全部跳过
+    const archivedDelta = path.join(pocketDir, 'vault', 'merged', path.basename(cleanRes.deltaSavedPath));
+    fs.copyFileSync(archivedDelta, path.join(pocketDir, 'vault', path.basename(cleanRes.deltaSavedPath)));
+    const previewDup = planDeltaMerge({
+      pocketDir,
+      passphrase,
+      env: main.env,
+    });
+    assert.equal(previewDup.summary.journalAdd, 0);
+    assert.equal(previewDup.summary.totalSkip >= 1, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

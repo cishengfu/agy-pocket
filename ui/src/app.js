@@ -801,7 +801,7 @@ function renderVerifyTab(st) {
     return `
       <div style="margin-top:10px;">
         <div class="kv-grid">
-          <div class="kv-box"><div class="kv-label">新增记忆/事件</div><div class="kv-val">${(s.memoryRecordsAdd || 0) + (s.memoryEventsAdd || 0)} 条</div></div>
+          <div class="kv-box"><div class="kv-label">新增记忆/事件</div><div class="kv-val">${(s.memoryRecordsAdd || 0) + (s.memoryEventsAdd || 0)} 条${s.journalAdd ? ` · 日记 +${s.journalAdd}` : ''}</div></div>
           <div class="kv-box"><div class="kv-label">项目/偏好</div><div class="kv-val">+${(s.projectsAdd || 0) + (s.preferencesAdd || 0)} · ~${(s.projectsUpdate || 0) + (s.preferencesUpdate || 0)}</div></div>
           <div class="kv-box"><div class="kv-label">主题页/随笔</div><div class="kv-val">+${(s.topicsAdd || 0) + (s.scratchpadAdd || 0)} · ~${(s.topicsUpdate || 0) + (s.scratchpadUpdate || 0)}</div></div>
           <div class="kv-box"><div class="kv-label">幂等跳过重复</div><div class="kv-val">${s.totalSkip || 0} 项${s.conflictsKeptLocal ? `（冲突保留 ${s.conflictsKeptLocal}）` : ''}</div></div>
