@@ -37,12 +37,22 @@
       {
         "id": "agy-scratchpad",
         "dirName": ".agy-scratchpad",
-        "exclude": [".git", "*.tmp"]
+        "exclude": [".git", ".write-locks", "*.tmp"]
       },
       {
         "id": "agy-ctx-guard",
         "dirName": ".agy-ctx-guard",
         "exclude": ["latest-status.json", "state.json", "*.tmp"]
+      },
+      {
+        "id": "agy-pulse",
+        "dirName": ".agy-pulse",
+        "exclude": ["secrets.json", ".write-locks", "notify-state.json", "state.json", "*.tmp"]
+      },
+      {
+        "id": "agy-engineer",
+        "dirName": ".agy-engineer",
+        "exclude": [".git", ".write-locks", "*.tmp"]
       }
     ],
     "rclone": {

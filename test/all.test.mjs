@@ -42,7 +42,13 @@ import {
   loadPassphraseDpapi,
   savePassphraseDpapi,
 } from '../lib/keychain.mjs';
-import { createDefaultManifest, normalizeManifest, readManifest, writeManifest } from '../lib/manifest.mjs';
+import {
+  createDefaultManifest,
+  DEFAULT_EXTRA_DATA_DIRS,
+  normalizeManifest,
+  readManifest,
+  writeManifest,
+} from '../lib/manifest.mjs';
 import {
   buildNtfsFixCommand,
   buildPanelStatus,
@@ -65,8 +71,10 @@ import {
 } from '../lib/paths.mjs';
 import {
   descendPocket,
+  discoverPluginExtraDataDirs,
   replaceDirWithBackup,
   resolveGitBinary,
+  rewireInstalledPlugins,
 } from '../lib/rebirth.mjs';
 import { installPlugin, resolveNodeRuntime } from '../scripts/install.mjs';
 
@@ -695,7 +703,16 @@ test('install.mjs 与 manifest 读写隔离测试 + 开源脱敏扫描', () => {
       let text = fs.readFileSync(file, 'utf8');
       const base = path.basename(file);
       if (base === 'README.md' || base === 'INSTALL_AGENT.md' || base === 'plugin.json') {
-        text = text.replace(/https:\/\/github\.com\/cishengfu\/(?:agy-(?:memory|pocket|scratchpad|pulse|ctx-guard)|farsight)\b/gi, '');
+        text = text.replace(
+          /https:\/\/github\.com\/cishengfu\/(?:agy-(?:memory|pocket|scratchpad|pulse|ctx-guard|engineer)|farsight|haji-agy-family)\b/gi,
+          ''
+        );
+      }
+      if (base === 'README.md') {
+        text = text.replace(
+          /https:\/\/raw\.githubusercontent\.com\/cishengfu\/haji-agy-family\/main\/showcase\//gi,
+          ''
+        );
       }
       if (base === 'plugin.json') {
         text = text
@@ -2776,4 +2793,214 @@ test('install: resolveNodeRuntime 在 agy-node 模式下透传 ELECTRON_RUN_AS_N
   const agyMode = resolveNodeRuntime({ ELECTRON_RUN_AS_NODE: '1' }, 'C:\\Fake\\Antigravity.exe');
   assert.equal(agyMode.mcpCommand, 'C:\\Fake\\Antigravity.exe');
   assert.deepEqual(agyMode.mcpEnvExtra, { ELECTRON_RUN_AS_NODE: '1' });
+});
+
+test('默认清单纳管 .agy-pulse 与 .agy-engineer 并排除敏感/锁文件', () => {
+  const pulse = DEFAULT_EXTRA_DATA_DIRS.find((d) => d.id === 'agy-pulse');
+  const eng = DEFAULT_EXTRA_DATA_DIRS.find((d) => d.id === 'agy-engineer');
+  assert.ok(pulse, '应默认纳管 agy-pulse');
+  assert.equal(pulse.dirName, '.agy-pulse');
+  for (const ex of ['secrets.json', '.write-locks', 'notify-state.json', 'state.json']) {
+    assert.equal(pulse.exclude.includes(ex), true, `agy-pulse 应排除 ${ex}`);
+  }
+  assert.ok(eng, '应默认纳管 agy-engineer');
+  assert.equal(eng.dirName, '.agy-engineer');
+  assert.equal(eng.exclude.includes('.write-locks'), true);
+});
+
+test('rewireInstalledPlugins 通用重写全插件 hooks.json 与历史硬编码 hook-*.mjs 首行', () => {
+  const dir = makeTempDir('agyp-rewire-hooks-');
+  try {
+    const pluginsRoot = path.join(dir, 'plugins');
+    const targetHome = path.join(dir, 'guest-home');
+    const targetMem = path.join(targetHome, '.agy-memory');
+    const targetNode = path.join(dir, 'runtime', 'node.exe');
+    fs.mkdirSync(path.dirname(targetNode), { recursive: true });
+    fs.writeFileSync(targetNode, 'NODE', 'utf8');
+
+    const writePlugin = (name, { mcpEnv, hooks, hookFiles }) => {
+      const pDir = path.join(pluginsRoot, name);
+      fs.mkdirSync(path.join(pDir, 'scripts'), { recursive: true });
+      if (mcpEnv) {
+        fs.writeFileSync(
+          path.join(pDir, 'mcp_config.json'),
+          JSON.stringify({ mcpServers: { [name]: { command: '{{NODE_EXE}}', args: [], env: mcpEnv } } }),
+          'utf8'
+        );
+      }
+      if (hooks) {
+        fs.writeFileSync(path.join(pDir, 'hooks.json'), JSON.stringify(hooks), 'utf8');
+      }
+      for (const [fName, content] of Object.entries(hookFiles || {})) {
+        fs.writeFileSync(path.join(pDir, 'scripts', fName), content, 'utf8');
+      }
+    };
+
+    const srcUser = 'SourceOwner';
+    writePlugin('agy-memory', {
+      mcpEnv: { AGY_MEMORY_HOME: '{{USERPROFILE}}/.agy-memory' },
+      hooks: {
+        'agy-memory': {
+          SessionStart: [{ type: 'command', command: `"C:\\Users\\${srcUser}\\node.exe" scripts/hook-session-start.mjs`, timeout: 10 }],
+          Stop: [{ type: 'command', command: `"C:\\Users\\${srcUser}\\node.exe" scripts/hook-stop.mjs`, timeout: 10 }],
+        },
+      },
+      hookFiles: {
+        'hook-session-start.mjs': `process.env.AGY_MEMORY_HOME = "C:\\\\Users\\\\${srcUser}\\\\.agy-memory";\nconsole.log("{}");\n`,
+        'hook-stop.mjs': `process.env.AGY_MEMORY_HOME = "C:\\\\Users\\\\${srcUser}\\\\.agy-memory";\nconsole.log("{}");\n`,
+      },
+    });
+
+    writePlugin('agy-ctx-guard', {
+      hooks: {
+        'agy-ctx-guard': {
+          PreInvocation: [{ type: 'command', command: 'node scripts/hook-pre-invocation.mjs', timeout: 5 }],
+        },
+      },
+      hookFiles: {
+        'hook-pre-invocation.mjs':
+          `if (!process.env.AGY_CTX_GUARD_HOME?.trim()) process.env.AGY_CTX_GUARD_HOME = "C:\\\\Users\\\\${srcUser}\\\\.agy-ctx-guard";\nconsole.log("{}");\n`,
+      },
+    });
+
+    writePlugin('agy-engineer', {
+      mcpEnv: { AGY_ENGINEER_DATA_DIR: '{{USERPROFILE}}/.agy-engineer' },
+      hooks: {
+        'agy-engineer': {
+          SessionStart: [{ type: 'command', command: '"C:\\Program Files\\nodejs\\node.exe" scripts/hook-session-start.mjs', timeout: 5 }],
+        },
+      },
+      hookFiles: {
+        'hook-session-start.mjs': `process.env.AGY_ENGINEER_DATA_DIR = "C:\\\\Users\\\\${srcUser}\\\\.agy-engineer";\nconsole.log("{}");\n`,
+      },
+    });
+
+    writePlugin('agy-pulse', {
+      mcpEnv: { AGY_PULSE_HOME: '{{USERPROFILE}}/.agy-pulse' },
+      hooks: {
+        'agy-pulse': {
+          SessionStart: [{ type: 'command', command: '"C:\\Program Files\\nodejs\\node.exe" scripts/hook-session-start.mjs', timeout: 10 }],
+          PreInvocation: [{ type: 'command', command: '"C:\\Program Files\\nodejs\\node.exe" scripts/hook-pre-invocation.mjs', timeout: 5 }],
+        },
+      },
+    });
+
+    const rewired = rewireInstalledPlugins(pluginsRoot, {
+      nodeExe: targetNode,
+      memoryDataDir: targetMem,
+      env: { homeDir: targetHome, nodeExe: targetNode },
+    });
+    assert.deepEqual(rewired, ['agy-ctx-guard', 'agy-engineer', 'agy-memory', 'agy-pulse']);
+
+    const memHook = fs.readFileSync(path.join(pluginsRoot, 'agy-memory', 'scripts', 'hook-session-start.mjs'), 'utf8');
+    assert.equal(memHook.includes(srcUser), false);
+    assert.equal(memHook.split('\n')[0], `process.env.AGY_MEMORY_HOME = ${JSON.stringify(targetMem)};`);
+
+    const ctxHook = fs.readFileSync(path.join(pluginsRoot, 'agy-ctx-guard', 'scripts', 'hook-pre-invocation.mjs'), 'utf8');
+    assert.equal(ctxHook.includes(srcUser), false);
+    assert.match(ctxHook.split('\n')[0], /^if \(!process\.env\.AGY_CTX_GUARD_HOME\?\.trim\(\)\) process\.env\.AGY_CTX_GUARD_HOME = /);
+    assert.equal(ctxHook.includes(JSON.stringify(path.join(targetHome, '.agy-ctx-guard'))), true);
+
+    const engHook = fs.readFileSync(path.join(pluginsRoot, 'agy-engineer', 'scripts', 'hook-session-start.mjs'), 'utf8');
+    assert.equal(engHook.includes(srcUser), false);
+    assert.equal(engHook.split('\n')[0], `process.env.AGY_ENGINEER_DATA_DIR = ${JSON.stringify(path.join(targetHome, '.agy-engineer'))};`);
+
+    const pulseHooks = JSON.parse(fs.readFileSync(path.join(pluginsRoot, 'agy-pulse', 'hooks.json'), 'utf8'));
+    assert.equal(pulseHooks['agy-pulse'].SessionStart[0].command.includes(targetNode), true);
+    assert.equal(pulseHooks['agy-pulse'].SessionStart[0].timeout, 10);
+    const engHooks = JSON.parse(fs.readFileSync(path.join(pluginsRoot, 'agy-engineer', 'hooks.json'), 'utf8'));
+    assert.equal(engHooks['agy-engineer'].SessionStart[0].command.includes(targetNode), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('借机自动探测插件 .agy-* 目录防漏清痕，且 guest-delta 绝不包含 secrets.json', () => {
+  const dir = makeTempDir('agyp-guest-autodiscover-');
+  try {
+    const main = buildSimulatedMainHost(path.join(dir, 'main'));
+    // 主力机安装 agy-pulse 与 agy-engineer，但 manifest.capture.extraDataDirs 故意只留 agy-scratchpad
+    for (const [pluginName, envVar, dotDir] of [
+      ['agy-pulse', 'AGY_PULSE_HOME', '.agy-pulse'],
+      ['agy-engineer', 'AGY_ENGINEER_DATA_DIR', '.agy-engineer'],
+    ]) {
+      const pDir = path.join(main.env.homeDir, '.gemini', 'config', 'plugins', pluginName);
+      fs.mkdirSync(pDir, { recursive: true });
+      fs.writeFileSync(path.join(pDir, 'plugin.json'), JSON.stringify({ name: pluginName }), 'utf8');
+      fs.writeFileSync(
+        path.join(pDir, 'mcp_config.json'),
+        JSON.stringify({
+          mcpServers: {
+            [pluginName]: {
+              command: main.env.nodeExe,
+              args: [path.join(pDir, 'scripts', 'mcp-server.mjs')],
+              env: { [envVar]: path.join(main.env.homeDir, dotDir) },
+            },
+          },
+        }),
+        'utf8'
+      );
+    }
+
+    const slimManifest = normalizeManifest({
+      capture: {
+        extraDataDirs: [{ id: 'agy-scratchpad', dirName: '.agy-scratchpad', exclude: ['.git', '*.tmp'] }],
+      },
+    });
+    const pocketDir = path.join(dir, 'pocket');
+    const passphrase = 'pass-autodiscover';
+    packPocket({ manifest: slimManifest, passphrase, destDir: pocketDir, includeRuntime: true, env: main.env });
+
+    // 验证 discoverPluginExtraDataDirs 纯函数能发现未纳管插件目录
+    const found = discoverPluginExtraDataDirs(
+      [
+        {
+          relPath: 'plugins/agy-pulse/mcp_config.json',
+          data: Buffer.from(JSON.stringify({ mcpServers: { s: { env: { AGY_PULSE_HOME: '{{USERPROFILE}}/.agy-pulse' } } } })),
+        },
+      ],
+      slimManifest.capture.extraDataDirs
+    );
+    assert.deepEqual(found.map((d) => d.dirName), ['.agy-pulse']);
+
+    // 借机降临到一台干净的朋友电脑
+    const friendHome = path.join(dir, 'friend-home');
+    fs.mkdirSync(friendHome, { recursive: true });
+    const friendEnv = {
+      homeDir: friendHome,
+      localAppData: path.join(dir, 'friend-local'),
+      appData: path.join(dir, 'friend-roaming'),
+      nodeExe: '',
+      hostName: 'FRIEND-PC',
+      userName: 'friend',
+    };
+    descendPocket({ pocketDir, passphrase, mode: 'guest', source: 'offline', env: friendEnv });
+
+    // 模拟借机启动宿主后，插件自动创建了 .agy-pulse（含 secrets.json）和 .agy-engineer
+    fs.mkdirSync(path.join(friendHome, '.agy-pulse'), { recursive: true });
+    fs.writeFileSync(path.join(friendHome, '.agy-pulse', 'secrets.json'), '{"token":"TOP_SECRET"}', 'utf8');
+    fs.writeFileSync(path.join(friendHome, '.agy-pulse', 'config.json'), '{"watch":[]}', 'utf8');
+    fs.mkdirSync(path.join(friendHome, '.agy-engineer', 'projects'), { recursive: true });
+    fs.writeFileSync(path.join(friendHome, '.agy-engineer', 'projects', 'p1.json'), '{"id":"p1"}', 'utf8');
+
+    const cleanRes = restoreHostAndClean({ pocketDir, passphrase, env: friendEnv });
+    assert.equal(cleanRes.ok, true);
+    assert.equal(fs.existsSync(path.join(friendHome, '.agy-pulse')), false, '借机清痕后不应残留 .agy-pulse');
+    assert.equal(fs.existsSync(path.join(friendHome, '.agy-engineer')), false, '借机清痕后不应残留 .agy-engineer');
+    assert.ok(cleanRes.deltaSavedPath);
+
+    const deltaPlain = decryptBuffer(fs.readFileSync(cleanRes.deltaSavedPath), passphrase);
+    const { entries: deltaEntries } = unpackBufferToEntries(deltaPlain);
+    assert.equal(
+      deltaEntries.some((e) => e.relPath.includes('secrets.json')),
+      false,
+      'guest-delta 绝不能包含 secrets.json'
+    );
+    assert.equal(
+      deltaEntries.some((e) => e.relPath === 'extra-data/agy-engineer/projects/p1.json'),
+      true
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
