@@ -53,6 +53,8 @@ const state = {
   toastTimer: null,
   hydrated: false,
   fallbackTimer: null,
+  focusRefreshTimer: null,
+  silentRefreshing: false,
   statusSeq: 0,
   syncSeq: 0,
   verifySeq: 0,
@@ -203,6 +205,72 @@ async function refreshStatus(destDirOverride, force = false) {
       render();
     }
   }
+}
+
+function isUserBusyOrEditing() {
+  if (
+    state.loading ||
+    state.syncing ||
+    state.verifying ||
+    state.savingManifest ||
+    state.ejecting ||
+    state.previewingDeltas ||
+    state.mergingDeltas ||
+    state.cleaningMerged
+  ) {
+    return true;
+  }
+  if (state.activeTab === 'manifest') return true;
+  if (
+    state.passphraseInput ||
+    state.verifyPassphraseInput ||
+    state.showCustomDest ||
+    state.passphraseMismatch ||
+    state.vaultCorruptedMessage
+  ) {
+    return true;
+  }
+  const tag = typeof document !== 'undefined' ? document.activeElement?.tagName : '';
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+async function silentRefreshStatus() {
+  if (!state.status || state.silentRefreshing || isUserBusyOrEditing()) return;
+  const seq = ++state.statusSeq;
+  state.silentRefreshing = true;
+  try {
+    const args = {
+      ...(state.selectedDestDir ? { destDir: state.selectedDestDir } : {}),
+      force: true,
+    };
+    const status = await callAppTool('pocket_ui_status', args);
+    if (seq !== state.statusSeq || isUserBusyOrEditing()) return;
+    applyStatus(status);
+    render();
+  } catch {
+    // 后台切回静默刷新失败不打扰用户
+  } finally {
+    state.silentRefreshing = false;
+  }
+}
+
+function stopFocusRefresh() {
+  if (state.focusRefreshTimer !== null && typeof clearTimeout === 'function') {
+    clearTimeout(state.focusRefreshTimer);
+    state.focusRefreshTimer = null;
+  }
+}
+
+function scheduleFocusRefresh() {
+  stopFocusRefresh();
+  if (typeof setTimeout !== 'function') {
+    silentRefreshStatus();
+    return;
+  }
+  state.focusRefreshTimer = setTimeout(() => {
+    state.focusRefreshTimer = null;
+    silentRefreshStatus();
+  }, 300);
 }
 
 async function runSync(allowPassphraseChange = false) {
@@ -1127,14 +1195,33 @@ async function bootstrap() {
     applyHostCtx(ctx);
   };
 
+  app.onteardown = async () => {
+    stopFocusRefresh();
+    if (state.fallbackTimer && typeof clearTimeout === 'function') {
+      clearTimeout(state.fallbackTimer);
+      state.fallbackTimer = null;
+    }
+    return {};
+  };
+
   try {
     await app.connect();
     applyHostCtx(app.getHostContext());
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          scheduleFocusRefresh();
+        }
+      });
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', scheduleFocusRefresh);
+    }
     if (!state.hydrated && !state.status) {
       state.fallbackTimer = setTimeout(() => {
         state.fallbackTimer = null;
         if (!state.hydrated && !state.status) {
-          refreshStatus();
+          refreshStatus(undefined, true);
         }
       }, 600);
     }

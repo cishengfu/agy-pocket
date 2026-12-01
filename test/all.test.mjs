@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import {
   collectDirEntries,
   extractBundleToDir,
@@ -3479,4 +3480,224 @@ test('审计回归: withMemoryLock 持续占用按超时退出不死循环 & L3 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('panel-service: 变动检测忽略高频猫娘偏好 hud_prefs.json，但打包快照仍完整保留且其他插件改动仍被捕获', () => {
+  const dir = makeTempDir('agyp-hud-prefs-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb-pocket');
+    const passphrase = 'Pass#HudPrefs2026';
+
+    packPocket({
+      manifest: mainHost.manifest,
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+
+    const packedMeta = JSON.parse(
+      fs.readFileSync(path.join(pocketDir, 'vault', 'pocket-meta.json'), 'utf8')
+    );
+    const sinceMs = Date.parse(packedMeta.packedAt);
+
+    // 1. 验证快照仍包含 hud_prefs.json（不丢失猫娘配置）
+    const verifyRes = verifyPocketVault({ pocketDir, passphrase, env: mainHost.env });
+    assert.equal(verifyRes.ok, true);
+    assert.equal(verifyRes.plugins.includes('gemini-neko-cockpit'), true);
+    const encSnap = fs.readFileSync(path.join(pocketDir, 'vault', 'snapshot.agyp.enc'));
+    const unpacked = unpackBufferToEntries(decryptBuffer(encSnap, passphrase));
+    assert.equal(
+      unpacked.entries.some((e) => e.relPath === 'plugins/gemini-neko-cockpit/hud_prefs.json'),
+      true
+    );
+
+    // 2. 仅更新 hud_prefs.json 的 mtime 到未来，不应触发本机有新改动告警
+    const hudPrefsPath = path.join(
+      mainHost.env.homeDir,
+      '.gemini',
+      'config',
+      'plugins',
+      'gemini-neko-cockpit',
+      'hud_prefs.json'
+    );
+    const futureMs = sinceMs + 15000;
+    fs.writeFileSync(hudPrefsPath, JSON.stringify({ x: 10, patCount: 199 }), 'utf8');
+    fs.utimesSync(hudPrefsPath, new Date(futureMs), new Date(futureMs));
+
+    const diffOnlyHud = detectLocalChanges(mainHost.manifest, sinceMs, mainHost.env);
+    assert.equal(diffOnlyHud.hasChanges, false);
+    assert.deepEqual(diffOnlyHud.changedCategories, []);
+
+    // 3. 真正修改普通插件文件时，detectLocalChanges 仍应准确捕获 plugins 类别
+    const pluginManifestPath = path.join(
+      mainHost.env.homeDir,
+      '.gemini',
+      'config',
+      'plugins',
+      'agy-memory',
+      'plugin.json'
+    );
+    fs.writeFileSync(pluginManifestPath, JSON.stringify({ name: 'agy-memory', version: '0.6.1' }), 'utf8');
+    fs.utimesSync(pluginManifestPath, new Date(futureMs), new Date(futureMs));
+
+    const diffRealPlugin = detectLocalChanges(mainHost.manifest, sinceMs, mainHost.env);
+    assert.equal(diffRealPlugin.hasChanges, true);
+    assert.equal(diffRealPlugin.changedCategories.some((c) => c.id === 'plugins'), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ui: 切回可见/聚焦静默刷新（force:true）、编辑态不打断、teardown 清理定时器', async () => {
+  const appSrc = fs
+    .readFileSync(new URL('../ui/src/app.js', import.meta.url), 'utf8')
+    .replace(/^import\s*\{[^}]*\}\s*from '@modelcontextprotocol\/ext-apps';/, '');
+
+  const calls = [];
+  let currentLevel = 'changes_pending';
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const timeouts = new Map();
+  const clearedTimeouts = [];
+  let nextTimerId = 1;
+
+  const rootEl = { innerHTML: '', addEventListener() {} };
+  const toastEl = { className: 'toast hidden', textContent: '' };
+
+  class MockApp {
+    async connect() {}
+    getHostContext() { return {}; }
+    async callServerTool(call) {
+      calls.push(JSON.parse(JSON.stringify(call)));
+      if (call.name === 'pocket_ui_status') {
+        return {
+          structuredContent: {
+            selectedDestDir: 'I:\\AGY-Pocket',
+            statusLevel: currentLevel,
+            statusMessage: currentLevel === 'fresh' ? '已同步' : '有新改动',
+            drives: [],
+            selectedPocket: {
+              exists: true,
+              hasVault: true,
+              hasSnapshot: true,
+              localChanges: { hasChanges: currentLevel !== 'fresh', changedCategories: [] },
+            },
+            manifest: { capture: {}, excludes: {} },
+            uiState: { withRuntime: true, useGhToken: true },
+          },
+        };
+      }
+      return { structuredContent: {} };
+    }
+  }
+
+  const document = {
+    visibilityState: 'hidden',
+    activeElement: null,
+    getElementById(id) {
+      if (id === 'root') return rootEl;
+      if (id === 'toast-box') return toastEl;
+      return null;
+    },
+    addEventListener(ev, fn) {
+      const list = docListeners.get(ev) || [];
+      list.push(fn);
+      docListeners.set(ev, list);
+    },
+  };
+
+  const window = {
+    addEventListener(ev, fn) {
+      const list = winListeners.get(ev) || [];
+      list.push(fn);
+      winListeners.set(ev, list);
+    },
+  };
+
+  const ui = vm.runInNewContext(
+    appSrc + '\n;({ state, app, scheduleFocusRefresh })',
+    {
+      App: MockApp,
+      document,
+      window,
+      setTimeout(fn, ms) {
+        const id = nextTimerId++;
+        timeouts.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout(id) {
+        clearedTimeouts.push(id);
+        timeouts.delete(id);
+      },
+      applyDocumentTheme() {},
+      applyHostStyleVariables() {},
+    }
+  );
+
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(docListeners.has('visibilitychange'), true);
+  assert.equal(winListeners.has('focus'), true);
+
+  // 1. 首次 600ms 兜底拉取带 force: true
+  for (const [id, entry] of [...timeouts.entries()]) {
+    if (entry.ms === 600) {
+      timeouts.delete(id);
+      await entry.fn();
+    }
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], { name: 'pocket_ui_status', arguments: { force: true } });
+  assert.equal(ui.state.status.statusLevel, 'changes_pending');
+
+  // 2. 外部完成同步后切回可见态，300ms 防抖静默刷新拿回最新 fresh 状态
+  currentLevel = 'fresh';
+  document.visibilityState = 'visible';
+  for (const fn of docListeners.get('visibilitychange')) fn();
+  for (const [id, entry] of [...timeouts.entries()]) {
+    if (entry.ms === 300) {
+      timeouts.delete(id);
+      await entry.fn();
+    }
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], {
+    name: 'pocket_ui_status',
+    arguments: { destDir: 'I:\\AGY-Pocket', force: true },
+  });
+  assert.equal(ui.state.status.statusLevel, 'fresh');
+
+  // 3. 在资产清单 tab 或输入口令时跳过静默刷新，避免打断编辑
+  ui.state.activeTab = 'manifest';
+  for (const fn of winListeners.get('focus')) fn();
+  for (const [id, entry] of [...timeouts.entries()]) {
+    if (entry.ms === 300) {
+      timeouts.delete(id);
+      await entry.fn();
+    }
+  }
+  assert.equal(calls.length, 2);
+
+  ui.state.activeTab = 'sync';
+  document.activeElement = { tagName: 'INPUT' };
+  ui.scheduleFocusRefresh();
+  for (const [id, entry] of [...timeouts.entries()]) {
+    if (entry.ms === 300) {
+      timeouts.delete(id);
+      await entry.fn();
+    }
+  }
+  assert.equal(calls.length, 2);
+  document.activeElement = null;
+
+  // 4. teardown 时清理挂起的防抖定时器
+  ui.scheduleFocusRefresh();
+  assert.equal(timeouts.size, 1);
+  await ui.app.onteardown();
+  assert.equal(timeouts.size, 0);
+  assert.equal(ui.state.focusRefreshTimer, null);
 });
