@@ -5,7 +5,7 @@
   "private": true,
   "description": "随身哈基米（AGY Pocket）：Google Antigravity 零依赖 U 盘随身转生与借机清痕还原引擎（含侧边栏控制面板）",
   "scripts": {
-    "test": "node --test test/all.test.mjs",
+    "test": "node --test test/*.test.mjs",
     "build:ui": "node scripts/build-ui.mjs",
     "install:plugin": "node scripts/install.mjs",
     "cli": "node scripts/cli.mjs"

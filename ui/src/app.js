@@ -172,11 +172,17 @@ function applyStatus(status) {
   } else {
     state.selectedDestDir = nextDir;
   }
+  // 只有未编辑的同步选项才跟随宿主设置。复选框失焦后，本次选择仍须保留到同步。
+  const previousOptions = state.status?.uiState;
+  if (!state.status || state.withRuntime === (previousOptions?.withRuntime !== false)) {
+    state.withRuntime = status.uiState?.withRuntime !== false;
+  }
+  if (!state.status || state.useGhToken === (previousOptions?.useGhToken !== false)) {
+    state.useGhToken = status.uiState?.useGhToken !== false;
+  }
   state.status = status;
   state.loading = false;
   state.error = '';
-  state.withRuntime = status.uiState?.withRuntime !== false;
-  state.useGhToken = status.uiState?.useGhToken !== false;
   if (status.selectedDestDir && !state.customDestInput) {
     state.customDestInput = status.selectedDestDir;
   }
