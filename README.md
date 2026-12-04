@@ -3,7 +3,7 @@
   <h1>随身哈基米 · AGY Pocket</h1>
   <p>零第三方依赖、安全加密的 <strong>Google Antigravity</strong> U 盘随身转生与借机清痕还原套件</p>
   <p>
-    <img src="https://img.shields.io/badge/version-v0.3.2-blue?style=flat-square" alt="version" />
+    <img src="https://img.shields.io/badge/version-v0.3.3-blue?style=flat-square" alt="version" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="license" />
     <img src="https://img.shields.io/badge/crypto-AES--256--GCM-orange?style=flat-square" alt="crypto" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="node" />
