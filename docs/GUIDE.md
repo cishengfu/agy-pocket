@@ -1,6 +1,6 @@
 # 随身哈基米 · AGY Pocket 详细指南（原理、安全模型与大白话翻译）
 
-> 本文档系统介绍 **`agy-pocket`**（v0.3.2）的设计理念、打包与恢复机制、**「永久换机」与「临时借机」双档边界**、内置侧边栏控制中心（MCP App），以及如何做到在他人电脑上“丝滑使用、不留痕迹”。
+> 本文档系统介绍 **`agy-pocket`**（v0.3.4）的设计理念、打包与恢复机制、**「永久换机」与「临时借机」双档边界**、内置侧边栏控制中心（MCP App），以及如何做到在他人电脑上“丝滑使用、不留痕迹”。
 
 ---
 
@@ -45,5 +45,5 @@
 
 ## 四、未来扩展留门（远视主义设计）
 
-- **跨平台与随身固态盘扩展位**：`manifest.json` 已内置 `platform` 字段与 `resolveEnv` 路径抽象，未来可零破坏补充 macOS / Linux `.sh` 双击入口；`rebirth.mjs` 已预留 `runtime/git/` 便携 MinGit 优先探测位，且通过 `capture.extraDataDirs` + 通用插件 `mcp_config.json` 重写支持任意新增自研插件数据（如哈基随笔 `~/.agy-scratchpad`）。
+- **跨平台与随身固态盘扩展位**：`manifest.json` 已内置 `platform` 字段与 `resolveEnv` 路径抽象，未来可零破坏补充 macOS / Linux `.sh` 双击入口；`rebirth.mjs` 已预留 `runtime/git/` 便携 MinGit 优先探测位，默认清单已纳管 `.agy-scratchpad`、`.agy-ctx-guard`、`.agy-pulse` 与 `.agy-engineer`，且借机自动探测全部已装插件数据目录防漏清痕，并支持将借机新增的 L3 `journal/` 对话分片增量加密带回主电脑合并归巢，同时对跨插件目录锁进行自愈与 `finally` 释放加固。
 - **刻意保留的轻量化边界**：为避免 U 盘体积失控与敏感业务源码外泄，刻意**不搬运**体积庞大的 `brain/` 历史会话二进制缓存及各业务代码仓库本身；同时保留轻快双 `.bat` 离线终端入口，并在 Antigravity 内置零运行时依赖的侧边栏控制中心（支持插盘自动探测、DPAPI 安全记口令、只读验包、借机增量归巢合并与归档轮转）。
