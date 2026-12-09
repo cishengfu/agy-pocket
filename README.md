@@ -3,7 +3,7 @@
   <h1>随身哈基米 · AGY Pocket</h1>
   <p>零第三方依赖、安全加密的 <strong>Google Antigravity</strong> U 盘随身转生与借机清痕还原套件</p>
   <p>
-    <img src="https://img.shields.io/badge/version-v0.3.4-blue?style=flat-square" alt="version" />
+    <img src="https://img.shields.io/badge/version-v0.3.5-blue?style=flat-square" alt="version" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="license" />
     <img src="https://img.shields.io/badge/crypto-AES--256--GCM-orange?style=flat-square" alt="crypto" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="node" />
@@ -31,7 +31,7 @@
      - 恢复全量记忆、插件、客户端设置、模板化 `mcp_config.json`、`rclone.conf`、每日定时冷备计划任务及汉化套件目录。
 4. **跨机零报错适配与未来扩展留门**：
    - 自动将外部 `mcp_config.json` 与**所有插件子目录内的 `mcp_config.json` / `hooks.json`**（如 `agy-memory`、`agy-scratchpad` 等）抽成 `{{USERPROFILE}}` / `{{NODE_EXE}}` 占位符并按目标机重写；
-   - 支持声明式 `capture.extraDataDirs`（默认纳入 `~/.agy-scratchpad` 与 `~/.agy-ctx-guard`），异机恢复与借机清痕均自动纳管增量与回滚；
+   - 支持声明式 `capture.extraDataDirs`（默认纳入 `~/.agy-scratchpad`、`~/.agy-ctx-guard`、`~/.agy-pulse`、`~/.agy-engineer` 与 `~/.agy-teacher`，并强排 `.agy-memory/.agy-backup-owner` 与 L3 本地缓存），异机恢复与借机清痕均自动纳管增量与回滚；
    - 异机还原时优先使用目标机系统 Node，缺失时无缝回退 U 盘自带的 `runtime/node.exe`，并自动跳过目标机上不存在本地依赖脚本的外部 MCP 服务；同时预留 `runtime/git/` 便携 MinGit 优先探测位，后续升级高速随身固态盘时零代码改动即可直连实时 Git。
 
 5. **可视化侧边栏控制中心（MCP App，零运行时依赖）**：
