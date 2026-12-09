@@ -129,8 +129,8 @@ export function installPlugin(opts = {}) {
           ...runtime.mcpEnvExtra,
         },
         tools: {
-          pocket_panel: { eager: true },
-          pocket_status: { eager: true },
+          pocket_panel: { eager: false },
+          pocket_status: { eager: false },
         },
       },
     },

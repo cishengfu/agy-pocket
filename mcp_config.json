@@ -7,10 +7,10 @@
       ],
       "tools": {
         "pocket_panel": {
-          "eager": true
+          "eager": false
         },
         "pocket_status": {
-          "eager": true
+          "eager": false
         }
       }
     }
