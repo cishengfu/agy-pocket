@@ -53,6 +53,11 @@
         "id": "agy-engineer",
         "dirName": ".agy-engineer",
         "exclude": [".git", ".write-locks", "*.tmp"]
+      },
+      {
+        "id": "agy-teacher",
+        "dirName": ".agy-teacher",
+        "exclude": [".git", ".write-locks", "*.tmp"]
       }
     ],
     "rclone": {
@@ -79,10 +84,14 @@
     "memoryFiles": [
       ".git",
       ".agy-memory.lock",
+      ".agy-backup-owner",
       "backup.log",
       "device.json",
       "sessions.jsonl",
-      "state.json"
+      "state.json",
+      "l3-cursors.json",
+      "journal",
+      "works"
     ],
     "localizationDirs": [
       "backups",

@@ -2797,9 +2797,10 @@ test('install: resolveNodeRuntime 在 agy-node 模式下透传 ELECTRON_RUN_AS_N
   assert.deepEqual(agyMode.mcpEnvExtra, { ELECTRON_RUN_AS_NODE: '1' });
 });
 
-test('默认清单纳管 .agy-pulse 与 .agy-engineer 并排除敏感/锁文件', () => {
+test('默认清单纳管 .agy-pulse、.agy-engineer 与 .agy-teacher 并排除敏感/锁与备份标记文件', () => {
   const pulse = DEFAULT_EXTRA_DATA_DIRS.find((d) => d.id === 'agy-pulse');
   const eng = DEFAULT_EXTRA_DATA_DIRS.find((d) => d.id === 'agy-engineer');
+  const teacher = DEFAULT_EXTRA_DATA_DIRS.find((d) => d.id === 'agy-teacher');
   assert.ok(pulse, '应默认纳管 agy-pulse');
   assert.equal(pulse.dirName, '.agy-pulse');
   for (const ex of ['secrets.json', '.write-locks', 'notify-state.json', 'state.json']) {
@@ -2808,6 +2809,14 @@ test('默认清单纳管 .agy-pulse 与 .agy-engineer 并排除敏感/锁文件'
   assert.ok(eng, '应默认纳管 agy-engineer');
   assert.equal(eng.dirName, '.agy-engineer');
   assert.equal(eng.exclude.includes('.write-locks'), true);
+  assert.ok(teacher, '应默认纳管 agy-teacher');
+  assert.equal(teacher.dirName, '.agy-teacher');
+  assert.equal(teacher.exclude.includes('.write-locks'), true);
+
+  const def = createDefaultManifest();
+  for (const ex of ['.agy-backup-owner', 'l3-cursors.json', 'journal', 'works']) {
+    assert.equal(def.excludes.memoryFiles.includes(ex), true, `默认 memoryFiles 应排除 ${ex}`);
+  }
 });
 
 test('rewireInstalledPlugins 通用重写全插件 hooks.json 与历史硬编码 hook-*.mjs 首行', () => {
@@ -3700,4 +3709,61 @@ test('ui: 切回可见/聚焦静默刷新（force:true）、编辑态不打断�
   await ui.app.onteardown();
   assert.equal(timeouts.size, 0);
   assert.equal(ui.state.focusRefreshTimer, null);
+});
+
+test('打包与改动检测强排 .agy-memory/.agy-backup-owner，避免每晚定时备份触发误报或外带本机标记', () => {
+  const dir = makeTempDir('agyp-backup-owner-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb-pocket');
+    const passphrase = 'Pass#BackupOwner2026';
+
+    // 刻意模拟未显式包含 .agy-backup-owner 的旧版 manifest
+    const baseManifest = discoverLocalProfile(mainHost.env).manifest;
+    const legacyManifest = normalizeManifest({
+      ...baseManifest,
+      excludes: {
+        ...baseManifest.excludes,
+        memoryFiles: ['.git', '.agy-memory.lock', 'backup.log', 'device.json', 'sessions.jsonl', 'state.json'],
+      },
+    });
+
+    const ownerDir = path.join(mainHost.env.homeDir, '.agy-memory', '.agy-backup-owner');
+    fs.mkdirSync(ownerDir, { recursive: true });
+    const markerPath = path.join(ownerDir, 'agy-memory-backup-20261209-220000.tar.gz');
+    fs.writeFileSync(markerPath, '{"owner":"main-pc"}\n', 'utf8');
+
+    packPocket({
+      manifest: legacyManifest,
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+
+    const encSnap = fs.readFileSync(path.join(pocketDir, 'vault', 'snapshot.agyp.enc'));
+    const unpacked = unpackBufferToEntries(decryptBuffer(encSnap, passphrase));
+    assert.equal(
+      unpacked.entries.some((e) => e.relPath.startsWith('memory/.agy-backup-owner/')),
+      false,
+      '快照不应包含本机定时备份归属标记目录 .agy-backup-owner'
+    );
+
+    // 模拟每晚 22:00 定时备份新增标记文件，不应触发本机有新改动提醒
+    const packedMeta = JSON.parse(
+      fs.readFileSync(path.join(pocketDir, 'vault', 'pocket-meta.json'), 'utf8')
+    );
+    const sinceMs = Date.parse(packedMeta.packedAt);
+    const futureMs = sinceMs + 20000;
+    const nextMarker = path.join(ownerDir, 'agy-memory-backup-20261210-220000.tar.gz');
+    fs.writeFileSync(nextMarker, '{"owner":"main-pc"}\n', 'utf8');
+    fs.utimesSync(nextMarker, new Date(futureMs), new Date(futureMs));
+
+    const diffOnlyOwner = detectLocalChanges(legacyManifest, sinceMs, mainHost.env);
+    assert.equal(diffOnlyOwner.hasChanges, false);
+    assert.deepEqual(diffOnlyOwner.changedCategories, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
