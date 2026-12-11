@@ -712,7 +712,35 @@ function renderSyncTab(st) {
           changedList.length > 0
             ? `<div style="margin-top:9px;">
                 <div class="muted-text" style="margin-bottom:4px;">上次打包后本机有变动的资产：</div>
-                <div class="pill-list">${changedList.map((c) => `<span class="badge badge-warn">${escapeHtml(c.label)}</span>`).join('')}</div>
+                <div class="change-group-list">
+                  ${changedList
+                    .map((c) => {
+                      const files = Array.isArray(c.changedFiles) ? c.changedFiles : [];
+                      const total = Number(c.changedCount || files.length || 0);
+                      const overflow = total > files.length ? total - files.length : 0;
+                      const filesHtml =
+                        files.length > 0
+                          ? `<ul class="change-file-list">${files
+                              .map(
+                                (f) =>
+                                  `<li class="change-file-row"><span class="mono">${escapeHtml(f.path)}</span><span class="muted-text">${escapeHtml(formatTimeAgo(f.mtime))}</span></li>`
+                              )
+                              .join('')}${
+                              overflow > 0
+                                ? `<li class="change-file-more muted-text">另有 ${overflow} 个文件有改动</li>`
+                                : ''
+                            }</ul>`
+                          : '';
+                      return `<div class="change-group">
+                        <div class="change-group-head">
+                          <span class="badge badge-warn">${escapeHtml(c.label)}</span>
+                          ${total > 0 ? `<span class="muted-text">${total} 个文件改动</span>` : ''}
+                        </div>
+                        ${filesHtml}
+                      </div>`;
+                    })
+                    .join('')}
+                </div>
               </div>`
             : ''
         }

@@ -3767,3 +3767,87 @@ test('打包与改动检测强排 .agy-memory/.agy-backup-owner，避免每晚�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('panel-service: 旧版清单也强排插件运行态噪声(*.log/*.pid/*.tmp/.bundle-cache)，并对真实变动输出最新文件明细', () => {
+  const dir = makeTempDir('agyp-plugin-noise-detail-');
+  try {
+    const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
+    const pocketDir = path.join(dir, 'usb-pocket');
+    const passphrase = 'Pass#NoiseDetail2026';
+
+    const baseManifest = discoverLocalProfile(mainHost.env).manifest;
+    const legacyManifest = normalizeManifest({
+      ...baseManifest,
+      excludes: {
+        ...baseManifest.excludes,
+        pluginFiles: ['runtime_server.json', '.git', 'node_modules'],
+      },
+    });
+
+    const prismDir = path.join(mainHost.env.homeDir, '.gemini', 'config', 'plugins', 'obsidian-prism');
+    fs.mkdirSync(path.join(prismDir, '.bundle-cache'), { recursive: true });
+    fs.writeFileSync(path.join(prismDir, 'plugin.json'), '{"name":"obsidian-prism","version":"1.0.9"}\n', 'utf8');
+    fs.writeFileSync(path.join(prismDir, 'config.json'), '{"palette":"obsidian"}\n', 'utf8');
+    fs.writeFileSync(path.join(prismDir, 'daemon.log'), '[daemon] started\n', 'utf8');
+    fs.writeFileSync(path.join(prismDir, '.daemon.pid'), '12345\n', 'utf8');
+    fs.writeFileSync(path.join(prismDir, 'state.tmp'), 'tmp\n', 'utf8');
+    fs.writeFileSync(path.join(prismDir, '.bundle-cache', 'shard-1.bin'), 'cache\n', 'utf8');
+
+    packPocket({
+      manifest: legacyManifest,
+      passphrase,
+      destDir: pocketDir,
+      includeRuntime: false,
+      sourceRoot: REPO_ROOT,
+      env: mainHost.env,
+    });
+
+    // 1. 快照保留插件真实文件，强排运行态日志/PID/临时/缓存文件
+    const encSnap = fs.readFileSync(path.join(pocketDir, 'vault', 'snapshot.agyp.enc'));
+    const unpacked = unpackBufferToEntries(decryptBuffer(encSnap, passphrase));
+    const relPaths = unpacked.entries.map((e) => e.relPath);
+    assert.equal(relPaths.includes('plugins/obsidian-prism/config.json'), true);
+    assert.equal(relPaths.includes('plugins/obsidian-prism/daemon.log'), false);
+    assert.equal(relPaths.includes('plugins/obsidian-prism/.daemon.pid'), false);
+    assert.equal(relPaths.includes('plugins/obsidian-prism/state.tmp'), false);
+    assert.equal(relPaths.some((p) => p.includes('.bundle-cache')), false);
+
+    // 2. 仅运行态噪声文件更新 mtime 时，不应触发“有新改动”
+    const packedMeta = JSON.parse(
+      fs.readFileSync(path.join(pocketDir, 'vault', 'pocket-meta.json'), 'utf8')
+    );
+    const sinceMs = Date.parse(packedMeta.packedAt);
+    const noiseMs = sinceMs + 20000;
+    for (const rel of ['daemon.log', '.daemon.pid', 'state.tmp', '.bundle-cache/shard-1.bin']) {
+      const target = path.join(prismDir, rel);
+      fs.writeFileSync(target, `updated-${rel}\n`, 'utf8');
+      fs.utimesSync(target, new Date(noiseMs), new Date(noiseMs));
+    }
+
+    const diffOnlyNoise = detectLocalChanges(legacyManifest, sinceMs, mainHost.env);
+    assert.equal(diffOnlyNoise.hasChanges, false);
+    assert.deepEqual(diffOnlyNoise.changedCategories, []);
+
+    // 3. 修改真实插件文件后，应返回按时间倒序排列的具体相对路径与变动计数
+    const olderMs = sinceMs + 25000;
+    const newerMs = sinceMs + 35000;
+    const cfgPath = path.join(prismDir, 'config.json');
+    const pkgPath = path.join(prismDir, 'plugin.json');
+    fs.writeFileSync(cfgPath, '{"palette":"crystal"}\n', 'utf8');
+    fs.utimesSync(cfgPath, new Date(olderMs), new Date(olderMs));
+    fs.writeFileSync(pkgPath, '{"name":"obsidian-prism","version":"1.0.10"}\n', 'utf8');
+    fs.utimesSync(pkgPath, new Date(newerMs), new Date(newerMs));
+
+    const diffReal = detectLocalChanges(legacyManifest, sinceMs, mainHost.env);
+    assert.equal(diffReal.hasChanges, true);
+    const pluginCat = diffReal.changedCategories.find((c) => c.id === 'plugins');
+    assert.ok(pluginCat);
+    assert.equal(pluginCat.changedCount, 2);
+    assert.deepEqual(
+      pluginCat.changedFiles.map((f) => f.path),
+      ['obsidian-prism/plugin.json', 'obsidian-prism/config.json']
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

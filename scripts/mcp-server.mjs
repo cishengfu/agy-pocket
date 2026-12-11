@@ -266,6 +266,17 @@ function formatStatusText(status) {
   if (status.selectedPocket?.lastPackedAt) {
     lines.push(`- 上次同步时间：${status.selectedPocket.lastPackedAt}`);
   }
+  const changedCats = status.selectedPocket?.localChanges?.changedCategories || [];
+  if (changedCats.length > 0) {
+    lines.push('- 待同步本机改动明细：');
+    for (const cat of changedCats) {
+      const files = Array.isArray(cat.changedFiles) ? cat.changedFiles : [];
+      const preview = files.slice(0, 5).map((f) => f.path).join('、');
+      const total = Number(cat.changedCount || files.length || 0);
+      const suffix = total > 5 ? ` 等共 ${total} 个文件` : total > 0 ? `（共 ${total} 个文件）` : '';
+      lines.push(`  * ${cat.label}${preview ? `：${preview}${suffix}` : ''}`);
+    }
+  }
   if (status.selectedPocket?.guestDeltas?.length > 0) {
     lines.push(`- 发现待合并借机增量包：${status.selectedPocket.guestDeltas.length} 份`);
   }

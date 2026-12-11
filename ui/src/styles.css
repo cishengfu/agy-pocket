@@ -327,3 +327,52 @@ button, input, select { font: inherit; color: inherit; }
 
 .delta-item:last-child { border-bottom: none; }
 .delta-item-body { flex: 1 1 auto; min-width: 0; word-break: break-word; }
+
+.change-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.change-group {
+  background: var(--bg-1);
+  border: 1px solid var(--bd-2);
+  border-radius: 8px;
+  padding: 7px 9px;
+}
+
+.change-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.change-file-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 6px 0 0;
+  border-top: 1px solid var(--bd-2);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.change-file-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.change-file-row > .muted-text {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.change-file-more {
+  padding-top: 2px;
+  font-size: 11.5px;
+}

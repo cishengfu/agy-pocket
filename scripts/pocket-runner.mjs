@@ -116,6 +116,7 @@ async function runCleanInteractive(pocketDir) {
   console.log('====================================================');
   console.log('  随身哈基米 · AGY Pocket — 借机结束一键清痕还原');
   console.log('====================================================\n');
+  console.log('提示：请先完全退出 Antigravity 客户端，避免后台插件进程占用文件导致还原受阻。\n');
 
   const activeFile = getActiveSessionPath(pocketDir);
   if (!fs.existsSync(activeFile)) {
