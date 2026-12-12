@@ -73,6 +73,7 @@ async function runDescendInteractive(pocketDir) {
   console.log('====================================================');
   console.log('  随身哈基米 · AGY Pocket — 一键降临 / 转生');
   console.log('====================================================\n');
+  console.log('提示：建议先退出 Antigravity 客户端再执行降临，避免后台进程占用或退出回写覆盖新配置。\n');
   console.log('请选择本次降临模式：');
   console.log('  [1] 临时借用朋友电脑（推荐：先原子备份宿主原配置，用完可一键清痕还原）');
   console.log('  [2] 永久换机恢复（全量写入记忆、插件、rclone 云备、计划任务与汉化套件）\n');
@@ -90,6 +91,7 @@ async function runDescendInteractive(pocketDir) {
 
   console.log('✅ 降临完成！');
   console.log(`- 记忆数据源：${res.memorySource}`);
+  console.log(`- 绑定 Node 运行时：${res.targetNodeExe}`);
   console.log(`- 已恢复插件（${res.restoredPlugins.length} 个）：${res.restoredPlugins.join(', ') || '无'}`);
   if (res.skippedMcpServers.length > 0) {
     console.log('- 已自动跳过目标机缺失依赖的外部 MCP：');
@@ -101,6 +103,7 @@ async function runDescendInteractive(pocketDir) {
     console.log('- 宿主防覆盖保护已开启：用完后请双击「02-借机结束一键清痕还原.bat」。');
   } else {
     console.log(`- rclone 云备配置：${res.rcloneRestored ? '已恢复' : '未启用或未包含'}`);
+    console.log(`- 客户端习惯偏好（白名单 7 项）：${res.clientPrefsRestored ? '已合并恢复' : '未启用或未包含'}`);
     console.log(`- 定时冷备计划任务：${res.scheduledTaskRegistered ? '已注册' : '未注册'}`);
     if (res.localizationRestored) {
       console.log('- 汉化套件已恢复到 %LOCALAPPDATA%\\AntigravityChineseLocalization（按需运行其中更新批处理即可）。');

@@ -19,6 +19,31 @@ const STATUS_BADGE = {
   guest_locked: { cls: 'badge-danger', text: '借机锁定态' },
 };
 
+function formatLocalDate(date) {
+  const d = date instanceof Date ? date : new Date(date);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function getDefaultGuestL3Range(days = 7, nowMs = Date.now()) {
+  const end = new Date(nowMs);
+  const n = Math.max(1, Math.floor(Number(days) || 7));
+  const start = new Date(end.getFullYear(), end.getMonth(), end.getDate() - (n - 1));
+  return {
+    dateFrom: formatLocalDate(start),
+    dateTo: formatLocalDate(end),
+  };
+}
+
+function normalizeRecentL3DaysClient(raw) {
+  const n = Number(raw);
+  return n === 3 || n === 7 ? n : 0;
+}
+
+const initialGuestRange = getDefaultGuestL3Range(7);
+
 const state = {
   activeTab: 'sync',
   status: null,
@@ -43,6 +68,16 @@ const state = {
   mergingDeltas: false,
   cleaningMerged: false,
   autoGitPushOnMerge: true,
+  guestL3Passphrase: '',
+  showGuestL3Passphrase: false,
+  guestL3DateFrom: initialGuestRange.dateFrom,
+  guestL3DateTo: initialGuestRange.dateTo,
+  guestL3IncludeJournal: true,
+  guestL3IncludeWorks: false,
+  guestL3DeviceId: '',
+  guestL3Pulling: false,
+  guestL3Result: null,
+  guestL3Seq: 0,
   loading: true,
   syncing: false,
   verifying: false,
@@ -54,6 +89,7 @@ const state = {
   hydrated: false,
   fallbackTimer: null,
   focusRefreshTimer: null,
+  privateRefreshTimer: null,
   silentRefreshing: false,
   statusSeq: 0,
   syncSeq: 0,
@@ -61,7 +97,7 @@ const state = {
   previewSeq: 0,
 };
 
-const app = new App({ name: 'agy-pocket-panel', version: '0.3.5' }, {});
+const app = new App({ name: 'agy-pocket-panel', version: '0.4.0' }, {});
 
 function escapeHtml(raw) {
   return String(raw ?? '')
@@ -152,15 +188,18 @@ function switchSelectedDestDir(nextDir) {
   state.verifyResult = null;
   state.deltaPreview = null;
   state.deltaMergeResult = null;
+  state.guestL3Result = null;
   state.passphraseMismatch = false;
   state.vaultCorruptedMessage = '';
   state.permissionError = null;
   state.syncSeq += 1;
   state.verifySeq += 1;
   state.previewSeq += 1;
+  state.guestL3Seq += 1;
   state.syncing = false;
   state.verifying = false;
   state.previewingDeltas = false;
+  state.guestL3Pulling = false;
 }
 
 function applyStatus(status) {
@@ -222,7 +261,8 @@ function isUserBusyOrEditing() {
     state.ejecting ||
     state.previewingDeltas ||
     state.mergingDeltas ||
-    state.cleaningMerged
+    state.cleaningMerged ||
+    state.guestL3Pulling
   ) {
     return true;
   }
@@ -230,6 +270,7 @@ function isUserBusyOrEditing() {
   if (
     state.passphraseInput ||
     state.verifyPassphraseInput ||
+    state.guestL3Passphrase ||
     state.showCustomDest ||
     state.passphraseMismatch ||
     state.vaultCorruptedMessage
@@ -240,14 +281,14 @@ function isUserBusyOrEditing() {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
-async function silentRefreshStatus() {
+async function silentRefreshStatus(force = true) {
   if (!state.status || state.silentRefreshing || isUserBusyOrEditing()) return;
   const seq = ++state.statusSeq;
   state.silentRefreshing = true;
   try {
     const args = {
       ...(state.selectedDestDir ? { destDir: state.selectedDestDir } : {}),
-      force: true,
+      ...(force ? { force: true } : {}),
     };
     const status = await callAppTool('pocket_ui_status', args);
     if (seq !== state.statusSeq || isUserBusyOrEditing()) return;
@@ -265,6 +306,23 @@ function stopFocusRefresh() {
     clearTimeout(state.focusRefreshTimer);
     state.focusRefreshTimer = null;
   }
+}
+
+function stopPrivateRefresh() {
+  if (state.privateRefreshTimer !== null && typeof clearTimeout === 'function') {
+    clearTimeout(state.privateRefreshTimer);
+    state.privateRefreshTimer = null;
+  }
+}
+
+function schedulePrivateStatusHydrate() {
+  stopPrivateRefresh();
+  if (typeof setTimeout !== 'function') return;
+  // 公开 pocket_panel 故意不回传跨工作区 recentActiveSessions，由仅应用可见的 pocket_ui_status 静默补拉（命中 5s 短缓存）
+  state.privateRefreshTimer = setTimeout(() => {
+    state.privateRefreshTimer = null;
+    return silentRefreshStatus(false);
+  }, 120);
 }
 
 function scheduleFocusRefresh() {
@@ -500,22 +558,108 @@ async function forgetSavedPassphrase() {
   }
 }
 
+async function runGuestPullL3() {
+  if (!state.status?.guestLock?.locked) {
+    showToast('仅临时借机锁定态下支持按日期临时拉取云端 L3 原话');
+    return;
+  }
+  const passphrase = String(state.guestL3Passphrase || '');
+  if (!passphrase) {
+    showToast('请输入本次拉取所需的 U 盘主口令（借机态不记忆口令）');
+    return;
+  }
+  const books = [];
+  if (state.guestL3IncludeJournal) books.push('journal');
+  if (state.guestL3IncludeWorks) books.push('works');
+  if (books.length === 0) {
+    showToast('请至少勾选一个 L3 账册（journal 或 works）');
+    return;
+  }
+  const dateFrom = String(state.guestL3DateFrom || '').trim();
+  const dateTo = String(state.guestL3DateTo || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateFrom) || !/^\d{4}-\d{2}-\d{2}$/.test(dateTo)) {
+    showToast('请选择合法的起止日期（YYYY-MM-DD）');
+    return;
+  }
+  if (dateFrom > dateTo) {
+    showToast('开始日期不能晚于结束日期');
+    return;
+  }
+
+  const targetDir = state.selectedDestDir || state.status?.guestLock?.pocketDir || '';
+  const deviceId = String(state.guestL3DeviceId || '').trim();
+  const seq = ++state.guestL3Seq;
+  state.guestL3Pulling = true;
+  state.guestL3Result = null;
+  render();
+
+  try {
+    const res = await callAppTool('pocket_ui_guest_pull_l3', {
+      ...(targetDir ? { destDir: targetDir } : {}),
+      passphrase,
+      books,
+      dateFrom,
+      dateTo,
+      ...(deviceId ? { deviceId } : {}),
+    });
+    if (seq !== state.guestL3Seq) return;
+    state.guestL3Result = res;
+    if (res?.ok || res?.partial || res?.code === 'PASSPHRASE_INVALID') {
+      state.guestL3Passphrase = '';
+    }
+    if (res && res.ok === false && !res.partial) {
+      showToast(res.message || '云端 L3 拉取未完成');
+    } else if (res?.partial) {
+      showToast(`已拉取 ${res.pulledCount || 0} 份分片，但有部分分片冲突或失败`);
+    } else if ((res?.pulledCount || 0) > 0) {
+      showToast(`已拉取 ${res.pulledCount} 份云端 L3 分片至本地借机临时缓存`);
+    } else if ((res?.cachedCount || 0) > 0 || (res?.keptNewerLocalCount || 0) > 0) {
+      showToast('所选时段 L3 分片已在本地借机缓存就绪');
+    } else {
+      showToast(`云端在 ${dateFrom} ~ ${dateTo} 未发现匹配的 L3 分片`);
+    }
+  } catch (err) {
+    if (seq !== state.guestL3Seq) return;
+    state.guestL3Result = { ok: false, message: err?.message || '云端 L3 拉取失败' };
+    showToast(err?.message || '云端 L3 拉取失败');
+  } finally {
+    if (seq === state.guestL3Seq) {
+      state.guestL3Pulling = false;
+      render();
+    }
+  }
+}
+
 async function saveManifestToggles() {
   const form = document.getElementById('manifest-form');
   if (!form) return;
+  if (state.status?.guestLock?.locked) {
+    showToast('借机锁定态禁止修改宿主机资产清单');
+    return;
+  }
+  const getChecked = (name) => Boolean(form.querySelector(`[name="${name}"]`)?.checked);
+  const daysEl = form.querySelector('[name="recentL3JournalDays"]');
+  const recentL3JournalDays = normalizeRecentL3DaysClient(daysEl?.value);
+  const payload = {
+    configJson: getChecked('configJson'),
+    mcpConfig: getChecked('mcpConfig'),
+    plugins: getChecked('plugins'),
+    memoryData: getChecked('memoryData'),
+    clientPrefsEnabled: getChecked('clientPrefsEnabled'),
+    recentL3JournalDays,
+    recentL3IncludeWorks: recentL3JournalDays > 0 && getChecked('recentL3IncludeWorks'),
+    rcloneEnabled: getChecked('rcloneEnabled'),
+    localizationEnabled: getChecked('localizationEnabled'),
+    scheduledTaskEnabled: getChecked('scheduledTaskEnabled'),
+  };
   state.savingManifest = true;
   render();
   try {
-    const getChecked = (name) => Boolean(form.querySelector(`[name="${name}"]`)?.checked);
-    const res = await callAppTool('pocket_ui_save_manifest', {
-      configJson: getChecked('configJson'),
-      mcpConfig: getChecked('mcpConfig'),
-      plugins: getChecked('plugins'),
-      memoryData: getChecked('memoryData'),
-      rcloneEnabled: getChecked('rcloneEnabled'),
-      localizationEnabled: getChecked('localizationEnabled'),
-      scheduledTaskEnabled: getChecked('scheduledTaskEnabled'),
-    });
+    const res = await callAppTool('pocket_ui_save_manifest', payload);
+    if (res && res.ok === false) {
+      showToast(res.message || '保存清单失败');
+      return;
+    }
     if (res?.status) applyStatus(res.status);
     showToast('资产清单已保存');
   } catch (err) {
@@ -622,6 +766,189 @@ function renderBanners(st) {
   return banners.join('');
 }
 
+function renderRecentSessionsCard(st) {
+  if (st.guestLock?.locked) return '';
+  const sessions = Array.isArray(st.recentActiveSessions) ? st.recentActiveSessions : [];
+  if (sessions.length === 0) return '';
+
+  const unrecordedCount = sessions.filter((s) => !s.hasRecentWorkspaceMemory).length;
+  const badgeHtml =
+    unrecordedCount > 0
+      ? `<span class="badge badge-warn">${unrecordedCount} 条所在工作区近 24h 无新记忆</span>`
+      : `<span class="badge badge-ok">共 ${sessions.length} 条 · 所在工作区均有近期记忆</span>`;
+
+  return `
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">近 24h 活跃会话提醒</h3>
+        ${badgeHtml}
+      </div>
+      <div class="muted-text">临出门前一眼核对：若下方标黄会话中有尚未沉淀的决定或踩坑，可先让哈基秘书记入长期记忆再更新 U 盘。</div>
+      <div class="session-list">
+        ${sessions
+          .map((s) => {
+            const recorded = Boolean(s.hasRecentWorkspaceMemory);
+            return `
+              <div class="session-item ${recorded ? '' : 'session-item-warn'}">
+                <div class="session-head">
+                  <div class="session-meta">
+                    <span class="badge badge-accent">${escapeHtml(s.workspace || 'global')}</span>
+                    <span class="muted-text">${Number(s.turns) || 1} 轮 · ${escapeHtml(formatTimeAgo(s.updatedAt))}</span>
+                  </div>
+                  <span class="badge ${recorded ? 'badge-ok' : 'badge-warn'}">${recorded ? '近 24h 有记忆' : '近 24h 无新记忆'}</span>
+                </div>
+                <div class="session-preview">${escapeHtml(s.preview || '（无文本预览）')}</div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+      <div class="action-bar" style="margin-top:8px;">
+        <button class="btn btn-sm" data-action="goto-manifest">${normalizeRecentL3DaysClient(st.manifest?.capture?.recentL3?.journalDays) > 0 ? '调整近期 L3 原话随行设置' : '去资产清单开启近期 L3 随行'}</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderGuestL3PullCard(st) {
+  if (!st.guestLock?.locked) return '';
+  const pocket = st.selectedPocket;
+  const targetDir = state.selectedDestDir || st.guestLock?.pocketDir || '';
+  const missingRclone = Boolean(pocket && pocket.exists && pocket.hasRuntimeRclone === false);
+  const res = state.guestL3Result;
+
+  const resultHtml = (() => {
+    if (!res) return '';
+    if (res.ok === false && !res.partial) {
+      const sizeHint =
+        res.code === 'SIZE_LIMIT_EXCEEDED' && res.plannedDownloadBytes
+          ? `<div class="muted-text" style="margin-top:4px;color:inherit;">计划拉取 ${formatBytes(res.plannedDownloadBytes)}（安全上限 ${formatBytes(res.maxTotalBytes || 256 * 1024 * 1024)}，匹配 ${res.matchedCount || 0} 份分片）。请缩小日期范围或取消勾选 works 后重试。</div>`
+          : '';
+      return `
+        <div class="banner banner-danger" style="margin-top:10px;flex-direction:column;align-items:stretch;">
+          <div>❌ 拉取未完成：${escapeHtml(res.message || '未知错误')}</div>
+          ${sizeHint}
+        </div>
+      `;
+    }
+    const bannerCls = res.partial ? 'banner-warn' : 'banner-ok';
+    const titleText = res.partial
+      ? `⚠️ 部分拉取完成：新拉取 ${res.pulledCount || 0} 份，但有 ${(res.failedShards || []).length} 份失败、${(res.conflicts || []).length} 份冲突`
+      : (res.pulledCount || 0) > 0
+        ? `✅ 已拉取 ${res.pulledCount} 份云端 L3 分片（${formatBytes(res.pulledBytes || 0)}），现可直接使用哈基秘书检索`
+        : (res.cachedCount || 0) > 0 || (res.keptNewerLocalCount || 0) > 0
+          ? `✅ 所选时段分片已在本地借机缓存就绪（命中缓存 ${res.cachedCount || 0} 份${res.keptNewerLocalCount ? `，保留更新本地随行 ${res.keptNewerLocalCount} 份` : ''}）`
+          : `ℹ️ 云端在 ${escapeHtml(res.dateFrom || state.guestL3DateFrom)} ~ ${escapeHtml(res.dateTo || state.guestL3DateTo)} 未发现匹配的 L3 分片`;
+
+    const pulledShards = Array.isArray(res.pulledShards) ? res.pulledShards : [];
+    const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+
+    return `
+      <div class="banner ${bannerCls}" style="margin-top:10px;flex-direction:column;align-items:stretch;">
+        <div><strong>${titleText}</strong></div>
+        <div class="kv-grid" style="margin-top:6px;">
+          <div class="kv-box"><div class="kv-label">本次新拉取</div><div class="kv-val">${res.pulledCount || 0} 份 · ${formatBytes(res.pulledBytes || 0)}</div></div>
+          <div class="kv-box"><div class="kv-label">命中本地缓存</div><div class="kv-val">${res.cachedCount || 0} 份</div></div>
+          <div class="kv-box"><div class="kv-label">保留本地更新</div><div class="kv-val">${res.keptNewerLocalCount || 0} 份</div></div>
+          <div class="kv-box"><div class="kv-label">云端匹配总数</div><div class="kv-val">${res.matchedCount || 0} 份</div></div>
+        </div>
+        ${
+          res.cacheRoot
+            ? `<div class="muted-text" style="margin-top:6px;color:inherit;">本地临时缓存位置：<span class="mono">${escapeHtml(res.cacheRoot)}</span>（借机结束执行清痕脚本时自动彻底清除）</div>`
+            : ''
+        }
+        ${
+          pulledShards.length > 0
+            ? `<div class="delta-list" style="margin-top:6px;">
+                ${pulledShards
+                  .map(
+                    (s) => `
+                      <div class="delta-item">
+                        <span class="badge badge-ok">${escapeHtml(s.book)}</span>
+                        <div class="delta-item-body">
+                          <span class="mono">${escapeHtml(s.relative)}</span>
+                          <span class="muted-text"> · ${formatBytes(s.bytes)}</span>
+                        </div>
+                      </div>
+                    `
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+        ${
+          warnings.length > 0
+            ? `<div style="margin-top:6px;color:var(--warn);font-size:12px;">⚠️ ${escapeHtml(warnings.join('；'))}</div>`
+            : ''
+        }
+      </div>
+    `;
+  })();
+
+  return `
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">按日期临时拉取云端 L3 原话</h3>
+        <span class="badge badge-accent">借机专属 · 凭据零落盘</span>
+      </div>
+      <div class="banner banner-info honest-notice">
+        <div><strong>安全边界说明（诚实区分内存凭据与本地临时缓存）：</strong></div>
+        <ul>
+          <li><strong>凭据仅驻内存</strong>：U 盘主口令与云端 <code>rclone.conf</code> 仅在本次内存解密，经 U 盘自带 <code>runtime/rclone.exe --config NUL</code> 注入，绝不落盘、绝不记忆口令。</li>
+          <li><strong>数据写入本地临时缓存</strong>：拉取的 L3 原话分片会暂存到本机 <span class="mono">~/.agy-memory/.guest-l3-cache/</span> 供哈基秘书检索，<strong>借机结束执行清痕脚本时自动彻底清除</strong>。</li>
+        </ul>
+      </div>
+      ${
+        missingRclone
+          ? `<div class="banner banner-warn"><div>⚠️ 当前 U 盘缺少便携 <span class="mono">runtime/rclone.exe</span>，借机安全策略禁止调用宿主机 rclone。请回主力机勾选「携带便携运行时」刷新 U 盘后再使用。</div></div>`
+          : ''
+      }
+      <div class="field-group" style="margin-bottom:8px;">
+        <label class="field-label" for="guest-l3-pass-input">U 盘主口令（每次显式输入，绝不缓存）</label>
+        <div class="input-row">
+          <input id="guest-l3-pass-input" class="input" type="${state.showGuestL3Passphrase ? 'text' : 'password'}" placeholder="输入本次解密云端凭据的 U 盘主口令" value="${escapeHtml(state.guestL3Passphrase)}" />
+          <button class="btn btn-sm" data-action="toggle-guest-l3-pass-vis">${state.showGuestL3Passphrase ? '隐藏' : '显示'}</button>
+        </div>
+      </div>
+      <div class="form-grid-2">
+        <div class="field-group">
+          <label class="field-label" for="guest-l3-date-from">开始日期</label>
+          <input id="guest-l3-date-from" class="input mono" type="date" value="${escapeHtml(state.guestL3DateFrom)}" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="guest-l3-date-to">结束日期</label>
+          <input id="guest-l3-date-to" class="input mono" type="date" value="${escapeHtml(state.guestL3DateTo)}" />
+        </div>
+      </div>
+      <div class="quick-range-bar">
+        <span class="muted-text">快捷范围：</span>
+        <button class="btn btn-sm" data-action="guest-l3-range" data-days="3">最近 3 天</button>
+        <button class="btn btn-sm" data-action="guest-l3-range" data-days="7">最近 7 天</button>
+        <button class="btn btn-sm" data-action="guest-l3-range" data-days="14">最近 14 天</button>
+        <button class="btn btn-sm" data-action="guest-l3-range" data-days="30">最近 30 天</button>
+      </div>
+      <div class="sub-control-box">
+        <div class="field-label" style="margin-bottom:2px;">拉取账册（单次安全上限 256 MB）</div>
+        <label class="check-row"><input id="chk-guest-l3-journal" type="checkbox" ${state.guestL3IncludeJournal ? 'checked' : ''} /><span>对话原话日记（journal，推荐默认开启）</span></label>
+        <label class="check-row"><input id="chk-guest-l3-works" type="checkbox" ${state.guestL3IncludeWorks ? 'checked' : ''} /><span>工具执行记录（works，体积较大，按需勾选）</span></label>
+      </div>
+      <div class="field-group" style="margin-bottom:10px;">
+        <label class="field-label" for="guest-l3-device-id">指定设备过滤（可选，留空拉取全部设备）</label>
+        <input id="guest-l3-device-id" class="input mono" placeholder="例如 DESKTOP-MAIN（留空表示全部设备）" value="${escapeHtml(state.guestL3DeviceId)}" />
+      </div>
+      ${
+        targetDir
+          ? `<div class="muted-text" style="margin-bottom:8px;">目标随身包：<span class="mono">${escapeHtml(targetDir)}</span></div>`
+          : ''
+      }
+      <button class="btn btn-primary btn-lg" data-action="guest-pull-l3" ${state.guestL3Pulling || missingRclone ? 'disabled' : ''}>
+        ${state.guestL3Pulling ? '正在通过内存凭据拉取云端 L3 分片...' : '按日期临时拉取云端 L3 原话'}
+      </button>
+      ${resultHtml}
+    </div>
+  `;
+}
+
 function renderSyncTab(st) {
   const drives = st.drives || [];
   const pocket = st.selectedPocket;
@@ -652,6 +979,8 @@ function renderSyncTab(st) {
         <button class="btn btn-primary" data-action="refresh">重新扫描 U 盘</button>
         ${customDirBlock}
       </div>
+      ${renderGuestL3PullCard(st)}
+      ${renderRecentSessionsCard(st)}
     `;
   }
 
@@ -705,7 +1034,11 @@ function renderSyncTab(st) {
           </div>
           <div class="kv-box">
             <div class="kv-label">便携运行时</div>
-            <div class="kv-val">${pocket.hasRuntimeNode ? 'node ✓' : 'node ✗'} · ${pocket.hasRuntimeRclone ? 'rclone ✓' : 'rclone ✗'}</div>
+            <div class="runtime-badge-list">
+              <span class="badge ${pocket.hasRuntimeNode ? 'badge-ok' : 'badge-muted'}" title="便携 Node.js 运行时 (runtime/node.exe)">node ${pocket.hasRuntimeNode ? '✓' : '✗'}</span>
+              <span class="badge ${pocket.hasRuntimeRclone ? 'badge-ok' : 'badge-muted'}" title="便携 rclone 云同步工具 (runtime/rclone.exe)">rclone ${pocket.hasRuntimeRclone ? '✓' : '✗'}</span>
+              <span class="badge ${pocket.hasRuntimeGit ? 'badge-ok' : 'badge-muted'}" title="可选便携 MinGit，放置于 U 盘 runtime/git 即可离线使用">git ${pocket.hasRuntimeGit ? '✓' : '✗'}</span>
+            </div>
           </div>
         </div>
         ${
@@ -800,14 +1133,16 @@ function renderSyncTab(st) {
       ${driveCardsHtml}
       ${customDirBlock}
     </div>
+    ${renderGuestL3PullCard(st)}
     ${healthCard}
+    ${renderRecentSessionsCard(st)}
     <div class="card">
       <div class="card-head">
         <h3 class="card-title">${isFirstPack ? '首次打包到 U 盘' : '一键同步更新 U 盘'}</h3>
         <span class="mono muted-text">${escapeHtml(state.selectedDestDir)}</span>
       </div>
       ${passphraseSection}
-      <label class="check-row"><input id="chk-with-runtime" type="checkbox" ${state.withRuntime ? 'checked' : ''} /><span>携带便携运行时（node.exe${st.rcloneExeFound ? ' + rclone.exe' : ''}，已存在同版本自动跳过）</span></label>
+      <label class="check-row"><input id="chk-with-runtime" type="checkbox" ${state.withRuntime ? 'checked' : ''} /><span>携带便携运行时（node.exe${st.rcloneExeFound ? ' + rclone.exe' : ''}，保留已有便携 git，同版本自动跳过）</span></label>
       <label class="check-row"><input id="chk-use-gh" type="checkbox" ${state.useGhToken ? 'checked' : ''} /><span>从本机 gh CLI 加密刷新 GitHub 令牌（${st.ghReady ? 'gh 已就绪 ✓' : '当前未检测到 gh 令牌，将保留旧包或仅离线包'}）</span></label>
       <div style="margin-top:10px;">
         <button class="btn btn-primary btn-lg" data-action="sync" ${state.syncing || st.guestLock?.locked ? 'disabled' : ''}>
@@ -830,6 +1165,10 @@ function renderManifestTab(st) {
   const assets = st.localAssets || {};
   const plugins = assets.plugins || [];
   const extraDirs = m.capture?.extraDataDirs || [];
+  const clientPrefsEnabled = m.capture?.clientPrefs?.enabled !== false;
+  const recentL3Days = normalizeRecentL3DaysClient(m.capture?.recentL3?.journalDays);
+  const recentL3IncludeWorks = recentL3Days > 0 && m.capture?.recentL3?.includeWorks === true;
+  const guestLocked = Boolean(st.guestLock?.locked);
 
   return `
     <form id="manifest-form" class="card">
@@ -840,6 +1179,13 @@ function renderManifestTab(st) {
       <label class="check-row">
         <input type="checkbox" name="configJson" ${m.capture?.configJson ? 'checked' : ''} />
         <div><strong>客户端设置 (config.json)</strong><div class="muted-text">${assets.configJson ? '本机已检测到' : '本机暂无'}</div></div>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" name="clientPrefsEnabled" ${clientPrefsEnabled ? 'checked' : ''} />
+        <div>
+          <strong>客户端习惯偏好 (app_storage.json 白名单)</strong>
+          <div class="muted-text">${assets.clientPrefs ? '本机已检测到 app_storage.json' : '本机暂无 app_storage.json'}（仅同步后台运行、防休眠、快捷键、字体与对比度等 7 项白名单，绝不带走登录态）</div>
+        </div>
       </label>
       <label class="check-row">
         <input type="checkbox" name="mcpConfig" ${m.capture?.mcpConfig ? 'checked' : ''} />
@@ -856,6 +1202,23 @@ function renderManifestTab(st) {
         <input type="checkbox" name="memoryData" ${m.capture?.memoryData ? 'checked' : ''} />
         <div><strong>哈基秘书记忆账本 (~/.agy-memory)</strong><div class="muted-text">远程仓库：${escapeHtml(assets.memoryRepo || m.repos?.memoryData?.repo || '未配置（仅离线快照）')}</div></div>
       </label>
+      <div class="sub-control-box">
+        <div class="select-row">
+          <div>
+            <strong>近期 L3 原话随行携带</strong>
+            <div class="muted-text">按本地自然日加密打包至 U 盘（单片 ≤ 32 MB、总量 ≤ 64 MB），出门离线可读</div>
+          </div>
+          <select id="sel-recent-l3-days" name="recentL3JournalDays" class="input select-inline">
+            <option value="0" ${recentL3Days === 0 ? 'selected' : ''}>关闭（默认，借机按需云端拉取）</option>
+            <option value="3" ${recentL3Days === 3 ? 'selected' : ''}>最近 3 天对话原话 (journal)</option>
+            <option value="7" ${recentL3Days === 7 ? 'selected' : ''}>最近 7 天对话原话 (journal)</option>
+          </select>
+        </div>
+        <label id="row-recent-l3-works" class="check-row ${recentL3Days === 0 ? 'check-row-disabled' : ''}" style="padding-bottom:0;margin-top:4px;">
+          <input id="chk-recent-l3-works" type="checkbox" name="recentL3IncludeWorks" ${recentL3IncludeWorks ? 'checked' : ''} ${recentL3Days === 0 ? 'disabled' : ''} />
+          <span>同时随行工具执行记录（works，体积较大，默认关闭）</span>
+        </label>
+      </div>
       <div class="kv-box" style="margin:6px 0;">
         <div class="kv-label">额外插件数据目录（自动纳管增删与借机清痕）</div>
         <div class="pill-list">${extraDirs.map((x) => `<span class="badge badge-accent">${escapeHtml(x.dirName)}</span>`).join('') || '<span class="muted-text">无</span>'}</div>
@@ -873,7 +1236,7 @@ function renderManifestTab(st) {
         <div><strong>永久换机后自动注册每日冷备计划任务</strong><div class="muted-text">每日 ${escapeHtml(m.capture?.scheduledTask?.time || '22:00')} 备份</div></div>
       </label>
       <div class="action-bar">
-        <button type="button" class="btn btn-primary" data-action="save-manifest" ${state.savingManifest ? 'disabled' : ''}>${state.savingManifest ? '保存中...' : '保存资产清单'}</button>
+        <button type="button" class="btn btn-primary" data-action="save-manifest" ${state.savingManifest || guestLocked ? 'disabled' : ''}>${state.savingManifest ? '保存中...' : guestLocked ? '借机锁定态不可修改清单' : '保存资产清单'}</button>
       </div>
     </form>
   `;
@@ -994,8 +1357,8 @@ function renderVerifyTab(st) {
              <div class="kv-grid">
                <div class="kv-box"><div class="kv-label">打包时间</div><div class="kv-val">${escapeHtml(formatTimeAgo(v.packedAt))}</div></div>
                <div class="kv-box"><div class="kv-label">来源主机</div><div class="kv-val">${escapeHtml(v.sourceHost || '—')}</div></div>
-               <div class="kv-box"><div class="kv-label">记忆文件数</div><div class="kv-val">${v.memoryFileCount} 个</div></div>
-               <div class="kv-box"><div class="kv-label">加密凭证状态</div><div class="kv-val">GH ${v.hasGithubToken ? '✓' : '✗'} · rclone ${v.hasRcloneConf ? '✓' : '✗'}</div></div>
+               <div class="kv-box"><div class="kv-label">记忆与随行 L3</div><div class="kv-val">${v.memoryFileCount} 个${v.recentL3FileCount ? ` · L3 ${v.recentL3FileCount} 片` : ''}</div></div>
+               <div class="kv-box"><div class="kv-label">凭证与客户端偏好</div><div class="kv-val">GH ${v.hasGithubToken ? '✓' : '✗'} · rclone ${v.hasRcloneConf ? '✓' : '✗'} · 偏好 ${v.hasClientPrefs ? '✓' : '✗'}</div></div>
              </div>
              <div style="margin-top:8px;">
                <div class="muted-text">包内插件 (${(v.plugins || []).length} 个)：</div>
@@ -1107,6 +1470,10 @@ function bindEvents() {
     if (t.id === 'passphrase-input') state.passphraseInput = t.value;
     if (t.id === 'verify-pass-input') state.verifyPassphraseInput = t.value;
     if (t.id === 'custom-dest-input') state.customDestInput = t.value;
+    if (t.id === 'guest-l3-pass-input') state.guestL3Passphrase = t.value;
+    if (t.id === 'guest-l3-date-from') state.guestL3DateFrom = t.value;
+    if (t.id === 'guest-l3-date-to') state.guestL3DateTo = t.value;
+    if (t.id === 'guest-l3-device-id') state.guestL3DeviceId = t.value;
   });
 
   root.addEventListener('change', (ev) => {
@@ -1115,6 +1482,22 @@ function bindEvents() {
     if (t.id === 'chk-with-runtime') state.withRuntime = t.checked;
     if (t.id === 'chk-use-gh') state.useGhToken = t.checked;
     if (t.id === 'chk-merge-git-push') state.autoGitPushOnMerge = t.checked;
+    if (t.id === 'chk-guest-l3-journal') state.guestL3IncludeJournal = t.checked;
+    if (t.id === 'chk-guest-l3-works') state.guestL3IncludeWorks = t.checked;
+    if (t.id === 'guest-l3-date-from') state.guestL3DateFrom = t.value;
+    if (t.id === 'guest-l3-date-to') state.guestL3DateTo = t.value;
+    if (t.id === 'sel-recent-l3-days') {
+      const days = normalizeRecentL3DaysClient(t.value);
+      const worksChk = typeof document !== 'undefined' ? document.getElementById('chk-recent-l3-works') : null;
+      const worksRow = typeof document !== 'undefined' ? document.getElementById('row-recent-l3-works') : null;
+      if (worksChk) {
+        worksChk.disabled = days === 0;
+        if (days === 0) worksChk.checked = false;
+      }
+      if (worksRow && worksRow.classList) {
+        worksRow.classList.toggle('check-row-disabled', days === 0);
+      }
+    }
   });
 
   root.addEventListener('click', (ev) => {
@@ -1146,6 +1529,16 @@ function bindEvents() {
     } else if (action === 'toggle-pass-vis') {
       state.showPassphraseText = !state.showPassphraseText;
       render();
+    } else if (action === 'toggle-guest-l3-pass-vis') {
+      state.showGuestL3Passphrase = !state.showGuestL3Passphrase;
+      render();
+    } else if (action === 'guest-l3-range') {
+      const range = getDefaultGuestL3Range(Number(btn.dataset.days) || 7);
+      state.guestL3DateFrom = range.dateFrom;
+      state.guestL3DateTo = range.dateTo;
+      render();
+    } else if (action === 'guest-pull-l3') {
+      runGuestPullL3();
     } else if (action === 'manual-pass') {
       state.forceManualPassphrase = true;
       render();
@@ -1161,6 +1554,9 @@ function bindEvents() {
       ejectCurrentDrive();
     } else if (action === 'goto-verify') {
       state.activeTab = 'verify';
+      render();
+    } else if (action === 'goto-manifest') {
+      state.activeTab = 'manifest';
       render();
     } else if (action === 'goto-sync') {
       state.activeTab = 'sync';
@@ -1211,6 +1607,13 @@ async function bootstrap() {
       state.hydrated = true;
       applyStatus(payload.initialStatus);
       render();
+      if (
+        !payload.initialStatus.guestLock?.locked &&
+        (!Array.isArray(payload.initialStatus.recentActiveSessions) ||
+          payload.initialStatus.recentActiveSessions.length === 0)
+      ) {
+        schedulePrivateStatusHydrate();
+      }
     }
   };
 
@@ -1221,6 +1624,7 @@ async function bootstrap() {
     state.previewingDeltas = false;
     state.mergingDeltas = false;
     state.cleaningMerged = false;
+    state.guestL3Pulling = false;
     showToast(reason ? `已取消：${reason}` : '操作已取消');
     render();
   };
@@ -1231,6 +1635,10 @@ async function bootstrap() {
 
   app.onteardown = async () => {
     stopFocusRefresh();
+    stopPrivateRefresh();
+    state.passphraseInput = '';
+    state.verifyPassphraseInput = '';
+    state.guestL3Passphrase = '';
     if (state.fallbackTimer && typeof clearTimeout === 'function') {
       clearTimeout(state.fallbackTimer);
       state.fallbackTimer = null;

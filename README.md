@@ -3,7 +3,7 @@
   <h1>随身哈基米 · AGY Pocket</h1>
   <p>零第三方依赖、安全加密的 <strong>Google Antigravity</strong> U 盘随身转生与借机清痕还原套件</p>
   <p>
-    <img src="https://img.shields.io/badge/version-v0.3.5-blue?style=flat-square" alt="version" />
+    <img src="https://img.shields.io/badge/version-v0.4.0-blue?style=flat-square" alt="version" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="license" />
     <img src="https://img.shields.io/badge/crypto-AES--256--GCM-orange?style=flat-square" alt="crypto" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="node" />
@@ -25,20 +25,23 @@
 3. **双档智能边界 + 防覆盖双锁**：
    - **临时借机模式（`guest`，推荐在他人电脑使用）**：
      - 降临前先对宿主原有的 `~/.gemini/config/` 与 `~/.agy-memory/` 做原子快照（`host-backup/`），并在宿主与 U 盘同步落双锁，严禁二次覆盖宿主原备；
-     - 默认跳过写入 `rclone.conf`、跳过注册 Windows 计划任务、跳过汉化改包目录，且内存解密凭证**绝不落盘**；
-     - 借机结束双击清痕：先把新产生的记忆加密存回 U 盘（或同步云端），再彻底抹除个人文件并 100% 原子还原宿主原有配置。
+     - 默认跳过写入 `rclone.conf`、跳过修改宿主 `app_storage.json`、跳过注册 Windows 计划任务与汉化改包目录，且内存解密凭证**绝不落盘**；
+     - 支持随行携带最近 3/7 天 L3 `journal/` 原话至 `~/.agy-memory/.guest-l3-cache/`（零回流膨胀），并在借机侧边栏提供**按日期临时拉取云端 L3 原话**（仅信任 U 盘 `runtime/rclone.exe --config NUL` 内存凭据，绝不记忆口令）；
+     - 借机结束双击清痕：先把新产生的记忆加密存回 U 盘（自动排除 `.guest-l3-cache`），再彻底抹除个人文件与临时缓存并 100% 原子还原宿主原有配置。
    - **永久换机模式（`permanent`）**：
-     - 恢复全量记忆、插件、客户端设置、模板化 `mcp_config.json`、`rclone.conf`、每日定时冷备计划任务及汉化套件目录。
+     - 恢复全量记忆（同名 L3 分片行级无损去重合并）、插件、客户端设置（`config.json` + `app_storage.json` 7 项纯习惯白名单，绝不带走登录态）、模板化 `mcp_config.json`、`rclone.conf`、每日定时冷备计划任务及汉化套件目录；
+     - 优先探测宿主机 `node.exe >= 20` 彻底解绑 U 盘，断网裸机自动将 U 盘便携 `runtime/node.exe`（及 `rclone.exe`）落盘至 `~/.agy-pocket/runtime/` 实现拔盘独立运行。
 4. **跨机零报错适配与未来扩展留门**：
    - 自动将外部 `mcp_config.json` 与**所有插件子目录内的 `mcp_config.json` / `hooks.json`**（如 `agy-memory`、`agy-scratchpad` 等）抽成 `{{USERPROFILE}}` / `{{NODE_EXE}}` 占位符并按目标机重写；
    - 支持声明式 `capture.extraDataDirs`（默认纳入 `~/.agy-scratchpad`、`~/.agy-ctx-guard`、`~/.agy-pulse`、`~/.agy-engineer` 与 `~/.agy-teacher`，并强排 `.agy-memory/.agy-backup-owner` 与 L3 本地缓存），异机恢复与借机清痕均自动纳管增量与回滚；
-   - 异机还原时优先使用目标机系统 Node，缺失时无缝回退 U 盘自带的 `runtime/node.exe`，并自动跳过目标机上不存在本地依赖脚本的外部 MCP 服务；同时预留 `runtime/git/` 便携 MinGit 优先探测位，后续升级高速随身固态盘时零代码改动即可直连实时 Git。
+   - 借机优先复用 U 盘 `runtime/node.exe`，永久换机优先探测宿主机系统 Node `>= 20`（裸机断网自动落盘至 `~/.agy-pocket/runtime/` 拔盘独立运行），并自动跳过目标机上不存在本地依赖脚本的外部 MCP 服务；同时原生支持 `runtime/git/` 便携 MinGit 探测（面板三态徽章 `node / rclone / git`），后续升级高速随身固态盘时零代码改动即可直连实时 Git。
 
 5. **可视化侧边栏控制中心（MCP App，零运行时依赖）**：
    - 在 Antigravity 左侧全局栏与右侧分屏 `+` 菜单提供「随身哈基米 · U盘控制」面板；
-   - **插盘自动侦测与无盘提醒**：自动发现可移动 U 盘与已有 `AGY-Pocket` 移动硬盘（支持手动路径兜底），未插盘时醒目提示；异步磁盘与 `gh` 探测配合短缓存与并发去重，切回面板瞬秒响应；
-   - **差异体检 + Windows DPAPI 安全记口令 + 一键更新**：自动对比本机记忆/插件/随笔最新修改时间提示待同步资产；支持本机 Windows `CurrentUser` DPAPI 加密记住主口令（绝不落盘明文、绝不进命令行）；刷新前试解旧保险箱防错顶，同步后支持一键打开目录与安全弹出 U 盘；
-   - **出门前只读验包 & 借机增量一键合并归巢 & 历史归档轮转清理**：可视化勾选资产清单；出门前一键校验口令与全量 SHA-256 完整性；回到主力机后可只读预览 `guest-delta-*.agyp.enc` 差异并一键合并归巢（覆盖记忆/项目/偏好/主题页/哈基随笔前自动留 `.pre-merge.bak`，可选自动 `git push` 记忆仓）；已合并增量自动移入 `vault/merged/` 轮转保留最近 10 份，并支持一键清空历史归档。
+   - **插盘自动侦测、三态运行时徽章与近 24h 活跃会话提醒**：自动发现可移动 U 盘与已有 `AGY-Pocket` 移动硬盘（支持手动路径兜底），展示 `node / rclone / git` 便携运行时状态；非借机态通过仅应用可见接口静默展示近 24h 活跃会话脱敏摘要与「近 24h 有记忆 / 无新记忆」标记，临出门前一眼防漏记；
+   - **差异体检 + Windows DPAPI 安全记口令 + 一键更新**：自动对比本机记忆/插件/随笔/客户端偏好白名单哈希与近期 L3 变动；支持本机 Windows `CurrentUser` DPAPI 加密记住主口令（绝不落盘明文、绝不进命令行）；刷新前试解旧保险箱防错顶，同步后支持一键打开目录与安全弹出 U 盘；
+   - **借机按日期临时拉取云端 L3 原话**：借机锁定态专属卡片，诚实区分内存凭据（每次手输口令 + U 盘 `runtime/rclone.exe --config NUL`）与本地临时缓存（`~/.agy-memory/.guest-l3-cache/`，离机清痕自动抹除），支持 3/7/14/30 天快捷范围与 256 MB 安全上限；
+   - **出门前只读验包 & 借机增量一键合并归巢 & 历史归档轮转清理**：可视化勾选资产清单（含 `app_storage.json` 7 项白名单与近期 3/7 天 L3 随行开关）；出门前一键校验口令与全量 SHA-256 完整性；回到主力机后可只读预览 `guest-delta-*.agyp.enc` 差异并一键合并归巢（覆盖记忆/项目/偏好/主题页/哈基随笔前自动留 `.pre-merge.bak`，可选自动 `git push` 记忆仓）；已合并增量自动移入 `vault/merged/` 轮转保留最近 10 份，并支持一键清空历史归档。
 
 ## 快速开始
 
@@ -85,7 +88,7 @@ E:\AGY-Pocket\
 ├─ 01-一键降临（永久换机或临时借机）.bat
 ├─ 02-借机结束一键清痕还原.bat
 ├─ README-U盘说明.txt
-├─ runtime\          # 可选：便携 node.exe / rclone.exe
+├─ runtime\          # 可选：便携 node.exe / rclone.exe / git\ (MinGit)
 ├─ engine\           # 纯开源引擎副本
 ├─ vault\            # AES-256-GCM 加密保险箱与离线快照
 └─ host-backup\      # 借机模式下的宿主原子备份与会话锁

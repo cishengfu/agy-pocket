@@ -4,13 +4,15 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { ejectRemovableDrive, openFolderInExplorer } from '../lib/drives.mjs';
-import { clearSavedPassphrase } from '../lib/keychain.mjs';
 import {
   buildPanelStatusAsync,
   cleanMergedDeltasFromPanel,
+  forgetPassphraseFromPanel,
   invalidatePanelCache,
   mergeGuestDeltasFromPanel,
   previewGuestDeltasFromPanel,
+  pullCloudL3ForGuestFromPanel,
+  readGuestLockInfo,
   saveManifestFromPanel,
   syncPocketFromPanel,
   verifyPocketVault,
@@ -145,6 +147,9 @@ const TOOLS = [
         mcpConfig: { type: 'boolean' },
         plugins: { type: 'boolean' },
         memoryData: { type: 'boolean' },
+        recentL3JournalDays: { type: 'number', enum: [0, 3, 7] },
+        recentL3IncludeWorks: { type: 'boolean' },
+        clientPrefsEnabled: { type: 'boolean' },
         rcloneEnabled: { type: 'boolean' },
         localizationEnabled: { type: 'boolean' },
         scheduledTaskEnabled: { type: 'boolean' },
@@ -223,6 +228,27 @@ const TOOLS = [
     },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'pocket_ui_guest_pull_l3',
+    description:
+      '（仅面板调用）借机模式下通过 --config NUL 内存注入按日期从云端拉取 L3 原话分片至本地借机临时缓存（绝不读取或缓存口令）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        destDir: { type: 'string' },
+        passphrase: { type: 'string' },
+        books: {
+          type: 'array',
+          items: { type: 'string', enum: ['journal', 'works'] },
+        },
+        dateFrom: { type: 'string' },
+        dateTo: { type: 'string' },
+        deviceId: { type: 'string' },
+      },
+      required: ['passphrase', 'dateFrom', 'dateTo'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ];
 
 function writeRpc(msg) {
@@ -293,9 +319,14 @@ async function handleToolCall(name, args = {}) {
       destDir: args.destDir,
       sessionPassphrase,
     });
+    // 公开 MCP 工具结果不回传跨工作区会话预览，由面板内仅应用可见的 pocket_ui_status 拉取
+    const publicInitialStatus = {
+      ...status,
+      recentActiveSessions: [],
+    };
     return appResult(formatStatusText(status), {
       initialTab,
-      initialStatus: status,
+      initialStatus: publicInitialStatus,
     });
   }
 
@@ -332,7 +363,7 @@ async function handleToolCall(name, args = {}) {
       return appResult(syncRes.message || '同步失败', syncRes, false);
     }
 
-    if (syncRes.effectivePassphrase) {
+    if (syncRes.effectivePassphrase && !readGuestLockInfo().locked) {
       sessionPassphrase = syncRes.effectivePassphrase;
     }
     // 剥离内部口令字段，严禁返回给前端或日志
@@ -351,12 +382,13 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'pocket_ui_verify') {
+    const guestLocked = readGuestLockInfo().locked;
     const verifyRes = verifyPocketVault({
       pocketDir: args.destDir,
       passphrase: args.passphrase,
-      sessionPassphrase,
+      sessionPassphrase: guestLocked ? '' : sessionPassphrase,
     });
-    if (typeof args.passphrase === 'string' && args.passphrase) {
+    if (!guestLocked && typeof args.passphrase === 'string' && args.passphrase) {
       sessionPassphrase = args.passphrase;
     }
     const failedCount = Number(verifyRes.failedDeltaCount || 0);
@@ -369,6 +401,9 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'pocket_ui_save_manifest') {
     const res = saveManifestFromPanel(args);
+    if (!res.ok) {
+      return appResult(res.message || '保存清单失败', res, false);
+    }
     invalidatePanelCache();
     const status = await buildPanelStatusAsync({ sessionPassphrase, forceRefresh: true });
     return appResult('已保存个人资产清单', { ...res, status });
@@ -376,10 +411,10 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'pocket_ui_forget_passphrase') {
     sessionPassphrase = '';
-    const cleared = clearSavedPassphrase();
+    const cleared = forgetPassphraseFromPanel();
     invalidatePanelCache();
     const status = await buildPanelStatusAsync({ sessionPassphrase, forceRefresh: true });
-    return appResult('已清除本机记住的主口令', { ...cleared, status });
+    return appResult(cleared.message || '已清除本机记住的主口令', { ...cleared, status });
   }
 
   if (name === 'pocket_ui_open_dir') {
@@ -395,13 +430,14 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'pocket_ui_preview_deltas') {
+    const guestLocked = readGuestLockInfo().locked;
     let previewRes;
     try {
       previewRes = previewGuestDeltasFromPanel({
         destDir: args.destDir,
         passphrase: args.passphrase,
         fileNames: args.fileNames,
-        sessionPassphrase,
+        sessionPassphrase: guestLocked ? '' : sessionPassphrase,
       });
     } catch (err) {
       if (err?.code === 'PASSPHRASE_REQUIRED') {
@@ -413,7 +449,7 @@ async function handleToolCall(name, args = {}) {
       }
       throw err;
     }
-    if (previewRes.effectivePassphrase) {
+    if (!guestLocked && previewRes.effectivePassphrase) {
       sessionPassphrase = previewRes.effectivePassphrase;
     }
     const { effectivePassphrase: _ignored, ...safePreview } = previewRes;
@@ -426,18 +462,19 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'pocket_ui_merge_deltas') {
+    const guestLocked = readGuestLockInfo().locked;
     const mergeRes = mergeGuestDeltasFromPanel({
       destDir: args.destDir,
       passphrase: args.passphrase,
       fileNames: args.fileNames,
       gitPush: args.gitPush,
       keepMerged: args.keepMerged,
-      sessionPassphrase,
+      sessionPassphrase: guestLocked ? '' : sessionPassphrase,
     });
     if (!mergeRes.ok) {
       return appResult(mergeRes.message || '增量合并失败', mergeRes, false);
     }
-    if (mergeRes.effectivePassphrase) {
+    if (!guestLocked && mergeRes.effectivePassphrase) {
       sessionPassphrase = mergeRes.effectivePassphrase;
     }
     const { effectivePassphrase: _ignored, ...safeMerge } = mergeRes;
@@ -460,6 +497,9 @@ async function handleToolCall(name, args = {}) {
       destDir: args.destDir,
       keep: args.keep,
     });
+    if (!cleanRes.ok) {
+      return appResult(cleanRes.message || '清理归档增量失败', cleanRes, false);
+    }
     invalidatePanelCache();
     const status = await buildPanelStatusAsync({
       destDir: args.destDir,
@@ -470,6 +510,34 @@ async function handleToolCall(name, args = {}) {
       `已清理 ${cleanRes.removedFiles.length} 份历史归档增量包`,
       { ...cleanRes, status }
     );
+  }
+
+  if (name === 'pocket_ui_guest_pull_l3') {
+    // 借机云端拉取严禁使用或写入 sessionPassphrase / DPAPI，仅使用本次显式传入口令
+    const pullRes = pullCloudL3ForGuestFromPanel({
+      destDir: args.destDir,
+      passphrase: args.passphrase,
+      books: args.books,
+      dateFrom: args.dateFrom,
+      dateTo: args.dateTo,
+      deviceId: args.deviceId,
+    });
+    if (!pullRes.ok && !pullRes.partial) {
+      return appResult(pullRes.message || '借机云端拉取失败', pullRes, false);
+    }
+    let summaryText;
+    if (pullRes.pulledCount > 0) {
+      summaryText = `已拉取 ${pullRes.pulledCount} 份云端 L3 分片至本地借机缓存` +
+        (pullRes.cachedCount > 0 ? `（另有 ${pullRes.cachedCount} 份已命中本地缓存）` : '') +
+        (pullRes.partial ? '，部分分片存在冲突或拉取失败' : '');
+    } else if (pullRes.cachedCount > 0 || pullRes.keptNewerLocalCount > 0) {
+      summaryText = `所选时段分片均已在本地借机缓存就绪（命中 ${pullRes.cachedCount} 份` +
+        (pullRes.keptNewerLocalCount > 0 ? `，保留更新本地随行 ${pullRes.keptNewerLocalCount} 份` : '') +
+        '）';
+    } else {
+      summaryText = `云端在 ${pullRes.dateFrom} ~ ${pullRes.dateTo} 未发现匹配的 L3 分片`;
+    }
+    return appResult(summaryText, pullRes);
   }
 
   return textResult(`未知工具：${name}`, true);

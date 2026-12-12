@@ -605,15 +605,20 @@ test('端到端永久换机模式仿真: 全量恢复记忆、插件、rclone.co
 
     let taskArgsReceived = null;
     let gitHeaderSeen = '';
+    let gitArgsHadSecret = false;
     const res = descendPocket({
       pocketDir,
       passphrase,
       mode: 'permanent',
       source: 'auto',
       env: newEnv,
-      gitRunner: (args) => {
-        const headerArg = args.find((a) => /^http\.https:\/\/github\.com\/\.extraHeader=/i.test(a));
-        gitHeaderSeen = headerArg || '';
+      gitRunner: (args, _cwd, extraEnv = {}) => {
+        if (args.some((a) => /Authorization:|extraHeader|ghp_/i.test(String(a)))) {
+          gitArgsHadSecret = true;
+        }
+        if (extraEnv?.GIT_CONFIG_KEY_0 === 'http.https://github.com/.extraHeader') {
+          gitHeaderSeen = String(extraEnv.GIT_CONFIG_VALUE_0 || '');
+        }
         const targetDir = args[args.length - 1];
         fs.mkdirSync(targetDir, { recursive: true });
         fs.writeFileSync(path.join(targetDir, 'preferences.md'), '# live git\n', 'utf8');
@@ -631,6 +636,7 @@ test('端到端永久换机模式仿真: 全量恢复记忆、插件、rclone.co
     assert.equal(res.scheduledTaskRegistered, true);
     assert.equal(res.localizationRestored, true);
     assert.equal(res.hostLocked, false);
+    assert.equal(gitArgsHadSecret, false, 'GitHub PAT 不得暴露在 git CLI 参数中');
     assert.match(gitHeaderSeen, /Authorization: Basic /);
     assert.equal(Array.isArray(taskArgsReceived), true);
     assert.equal(taskArgsReceived.includes('AGY-Memory-AutoBackup'), true);
@@ -1803,8 +1809,11 @@ test('安全审计回归 #3 #6 #7 #8 #9 #14: 并发独占锁、符号链接拦�
       source: 'online',
       skipScheduledTask: true,
       env: { ...lockEnv, homeDir: path.join(dir, 'corp-home') },
-      gitRunner: (args) => {
-        if (args.some((a) => /Authorization:\s*Basic/i.test(a))) {
+      gitRunner: (args, _cwd, extraEnv = {}) => {
+        if (
+          args.some((a) => /Authorization:\s*Basic/i.test(a)) ||
+          Object.values(extraEnv || {}).some((v) => /Authorization:\s*Basic/i.test(String(v)))
+        ) {
           seenAuthHeader = true;
         }
         const target = args[args.length - 1];
