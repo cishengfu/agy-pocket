@@ -61,9 +61,15 @@ test('焦点刷新返回时保留用户刚修改的同步选项，更新后原�
     addEventListener() {},
   };
   const source = fs.readFileSync(new URL('../ui/src/app.js', import.meta.url), 'utf8')
-    .replace(/^import\s*\{[^}]*\}\s*from '@modelcontextprotocol\/ext-apps';/, '');
+    .replace(/^import\s*\{[^}]*\}\s*from\s*['"][^'"]+['"];/, '');
   const ui = vm.runInNewContext(source + '\n;({ app, state, silentRefreshStatus, runSync })', {
-    App: MockApp, document, setTimeout: () => 1, clearTimeout() {},
+    App: MockApp,
+    applyDocumentTheme() {},
+    applyHostFonts() {},
+    applyHostStyleVariables() {},
+    document,
+    setTimeout: () => 1,
+    clearTimeout() {},
   });
   await new Promise(resolve => setImmediate(resolve));
   ui.app.ontoolresult({ structuredContent: { initialStatus: status('changes_pending') } });

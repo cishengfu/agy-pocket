@@ -1,8 +1,9 @@
 import {
   App,
   applyDocumentTheme,
+  applyHostFonts,
   applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
+} from './mcp-app-bridge.js';
 
 const TABS = [
   { id: 'sync', label: 'U 盘同步' },
@@ -172,6 +173,7 @@ function applyHostCtx(ctx) {
   if (!ctx) return;
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
 }
 
 async function callAppTool(name, args = {}) {

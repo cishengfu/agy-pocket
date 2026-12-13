@@ -712,7 +712,7 @@ test('install.mjs 与 manifest 读写隔离测试 + 开源脱敏扫描', () => {
       const base = path.basename(file);
       if (base === 'README.md' || base === 'INSTALL_AGENT.md' || base === 'plugin.json') {
         text = text.replace(
-          /https:\/\/github\.com\/cishengfu\/(?:agy-(?:memory|pocket|scratchpad|pulse|ctx-guard|engineer)|farsight|haji-agy-family)\b/gi,
+          /https:\/\/github\.com\/cishengfu\/(?:agy-(?:memory|pocket|scratchpad|pulse|ctx-guard|engineer|teacher)|farsight|haji-agy-family)\b/gi,
           ''
         );
       }
@@ -3572,7 +3572,7 @@ test('panel-service: 变动检测忽略高频猫娘偏好 hud_prefs.json，但�
 test('ui: 切回可见/聚焦静默刷新（force:true）、编辑态不打断、teardown 清理定时器', async () => {
   const appSrc = fs
     .readFileSync(new URL('../ui/src/app.js', import.meta.url), 'utf8')
-    .replace(/^import\s*\{[^}]*\}\s*from '@modelcontextprotocol\/ext-apps';/, '');
+    .replace(/^import\s*\{[^}]*\}\s*from\s*['"][^'"]+['"];/, '');
 
   const calls = [];
   let currentLevel = 'changes_pending';
@@ -3651,6 +3651,7 @@ test('ui: 切回可见/聚焦静默刷新（force:true）、编辑态不打断�
         timeouts.delete(id);
       },
       applyDocumentTheme() {},
+      applyHostFonts() {},
       applyHostStyleVariables() {},
     }
   );

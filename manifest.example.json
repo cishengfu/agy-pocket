@@ -5,34 +5,20 @@
     "memoryData": {
       "repo": "https://github.com/your-name/agy-memory-data.git",
       "branch": "main"
-    },
-    "personalPlugins": {
-      "repo": "https://github.com/your-name/agy-personal-plugins.git",
-      "branch": "main"
-    },
-    "publicPlugins": [
-      {
-        "name": "agy-memory",
-        "repo": "https://github.com/your-name/agy-memory.git",
-        "branch": "main"
-      },
-      {
-        "name": "farsight",
-        "repo": "https://github.com/your-name/farsight.git",
-        "branch": "main"
-      },
-      {
-        "name": "agy-ctx-guard",
-        "repo": "https://github.com/your-name/agy-ctx-guard.git",
-        "branch": "main"
-      }
-    ]
+    }
   },
   "capture": {
     "configJson": true,
     "mcpConfig": true,
     "plugins": true,
     "memoryData": true,
+    "recentL3": {
+      "journalDays": 0,
+      "includeWorks": false
+    },
+    "clientPrefs": {
+      "enabled": true
+    },
     "extraDataDirs": [
       {
         "id": "agy-scratchpad",
@@ -79,25 +65,38 @@
     "pluginFiles": [
       "runtime_server.json",
       ".git",
-      "node_modules"
+      "node_modules",
+      "*.log",
+      "*.pid",
+      "*.tmp",
+      ".bundle-cache",
+      "turn_baselines.json",
+      "prompt_quota_log.json",
+      ".relaunch-prompt-state.json"
     ],
     "memoryFiles": [
       ".git",
       ".agy-memory.lock",
       ".agy-backup-owner",
       "backup.log",
+      "maintenance.log",
+      "dream-snapshots",
       "device.json",
       "sessions.jsonl",
       "state.json",
       "l3-cursors.json",
       "journal",
-      "works"
+      "works",
+      ".guest-l3-cache",
+      ".guest-mode.json"
     ],
     "localizationDirs": [
       "backups",
       "downloads",
       "staged",
-      "check.log"
+      "check.log",
+      "state.json",
+      "neko-hooks-cache"
     ]
   },
   "guestDefaults": {

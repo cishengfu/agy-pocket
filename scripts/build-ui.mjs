@@ -6,7 +6,7 @@ import esbuild from 'esbuild';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC_DIR = path.join(REPO_ROOT, 'ui', 'src');
 const OUT_FILE = path.join(REPO_ROOT, 'ui', 'pocket.html');
-const MAX_BYTES = 1024 * 1024;
+const MAX_BYTES = 120 * 1024;
 
 async function main() {
   const entryJs = path.join(SRC_DIR, 'app.js');

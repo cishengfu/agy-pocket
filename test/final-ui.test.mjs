@@ -43,7 +43,7 @@ function createUiHarness(toolHandler) {
 
   const source = fs
     .readFileSync(new URL('../ui/src/app.js', import.meta.url), 'utf8')
-    .replace(/^import\s*\{[^}]*\}\s*from '@modelcontextprotocol\/ext-apps';/, '');
+    .replace(/^import\s*\{[^}]*\}\s*from\s*['"][^'"]+['"];/, '');
 
   const api = vm.runInNewContext(
     source +
@@ -51,6 +51,7 @@ function createUiHarness(toolHandler) {
     {
       App: MockApp,
       applyDocumentTheme() {},
+      applyHostFonts() {},
       applyHostStyleVariables() {},
       document,
       setTimeout(fn, delay) {
@@ -440,17 +441,192 @@ test('Slice 3B UI: 清单页渲染与保存 clientPrefsEnabled / recentL3Journal
   assert.equal(savedPayloads.length, 2);
 });
 
-test('Slice 3B UI 构建产物: ui/pocket.html 自包含构建完整且无残留模板占位符', () => {
+test('Slice 3B UI 构建产物: ui/pocket.html 体积 <= 120 KB、零 zod/ext-apps 依赖且无残留模板占位符', () => {
   const htmlPath = new URL('../ui/pocket.html', import.meta.url);
   assert.equal(fs.existsSync(htmlPath), true, 'ui/pocket.html 必须已通过 npm run build:ui 构建');
   const html = fs.readFileSync(htmlPath, 'utf8');
   const bytes = Buffer.byteLength(html, 'utf8');
-  assert.equal(bytes > 1024 && bytes < 1024 * 1024, true, `ui/pocket.html 体积异常：${bytes}`);
+  const MAX_UI_BYTES = 120 * 1024;
+  assert.equal(
+    bytes > 1024 && bytes <= MAX_UI_BYTES,
+    true,
+    `ui/pocket.html 体积应控制在 120 KB 内防依赖反弹，当前：${bytes} bytes`
+  );
   assert.equal(html.includes('/*__CSS__*/'), false);
   assert.equal(html.includes('/*__JS__*/'), false);
+  assert.equal(html.includes('cfWorkerProvider'), false, '不应打包 @modelcontextprotocol/client');
+  assert.equal(html.includes('zod/v4'), false, '不应打包 zod');
   assert.equal(html.includes('pocket_ui_guest_pull_l3'), true);
   assert.equal(html.includes('recentL3JournalDays'), true);
   assert.equal(html.includes('clientPrefsEnabled'), true);
   assert.equal(html.includes('hasRuntimeGit'), true);
   assert.equal(html.includes('recentActiveSessions'), true);
+});
+
+test('零依赖 mcp-app-bridge: JSON-RPC 2.0 握手、工具调用、宿主主题联动、ping 与 teardown 全链路', async () => {
+  const {
+    App,
+    LATEST_PROTOCOL_VERSION,
+    applyDocumentTheme,
+    applyHostStyleVariables,
+  } = await import('../ui/src/mcp-app-bridge.js');
+
+  const attrs = new Map();
+  const styles = new Map();
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+
+  const listeners = new Set();
+  const posted = [];
+  const fakeHost = {
+    postMessage(msg) {
+      posted.push(msg);
+      if (msg.method === 'ui/initialize') {
+        queueMicrotask(() => {
+          emitFromHost({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: LATEST_PROTOCOL_VERSION,
+              hostInfo: { name: 'antigravity-test', version: '1.0.0' },
+              hostCapabilities: { serverTools: {} },
+              hostContext: { theme: 'dark', styles: { variables: { '--bg': '#111' } } },
+            },
+          });
+        });
+      } else if (msg.method === 'tools/call') {
+        queueMicrotask(() => {
+          if (msg.params?.name === 'fail_tool') {
+            emitFromHost({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: -32000, message: '模拟后端异常' },
+            });
+          } else {
+            emitFromHost({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { structuredContent: { ok: true, echo: msg.params?.arguments } },
+            });
+          }
+        });
+      }
+    },
+  };
+
+  function emitFromHost(data, source = fakeHost) {
+    for (const fn of [...listeners]) {
+      fn({ data, source });
+    }
+  }
+
+  globalThis.document = {
+    documentElement: {
+      setAttribute(k, v) {
+        attrs.set(k, v);
+      },
+      style: {
+        colorScheme: '',
+        setProperty(k, v) {
+          styles.set(k, v);
+        },
+      },
+    },
+  };
+  globalThis.window = {
+    parent: fakeHost,
+    addEventListener(type, fn) {
+      if (type === 'message') listeners.add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (type === 'message') listeners.delete(fn);
+    },
+  };
+
+  try {
+    const app = new App({ name: 'test-panel', version: '0.4.0' }, {}, { autoResize: false });
+    const received = { toolResult: null, ctxChange: null, cancelled: null, teardownCalled: false };
+    app.ontoolresult = (p) => {
+      received.toolResult = p;
+    };
+    app.onhostcontextchanged = (ctx) => {
+      received.ctxChange = ctx;
+    };
+    app.ontoolcancelled = (p) => {
+      received.cancelled = p;
+    };
+    app.onteardown = async () => {
+      received.teardownCalled = true;
+      return { cleaned: true };
+    };
+
+    await app.connect();
+    assert.equal(posted.some((m) => m.method === 'ui/initialize'), true);
+    assert.equal(posted.some((m) => m.method === 'ui/notifications/initialized'), true);
+    assert.equal(app.getHostContext()?.theme, 'dark');
+
+    applyDocumentTheme(app.getHostContext().theme);
+    applyHostStyleVariables(app.getHostContext().styles.variables);
+    assert.equal(attrs.get('data-theme'), 'dark');
+    assert.equal(globalThis.document.documentElement.style.colorScheme, 'dark');
+    assert.equal(styles.get('--bg'), '#111');
+
+    // 工具调用成功 & 失败
+    const res = await app.callServerTool({ name: 'pocket_ui_status', arguments: { force: true } });
+    assert.deepEqual(res.structuredContent, { ok: true, echo: { force: true } });
+    await assert.rejects(
+      () => app.callServerTool({ name: 'fail_tool', arguments: {} }),
+      /模拟后端异常/
+    );
+
+    // 忽略非宿主来源消息
+    emitFromHost(
+      { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { spoofed: true } },
+      { other: true }
+    );
+    assert.equal(received.toolResult, null);
+
+    // 正常通知
+    emitFromHost({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: { structuredContent: { initialTab: 'sync' } },
+    });
+    assert.deepEqual(received.toolResult, { structuredContent: { initialTab: 'sync' } });
+
+    emitFromHost({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/host-context-changed',
+      params: { theme: 'light' },
+    });
+    assert.equal(app.getHostContext()?.theme, 'light');
+    assert.equal(received.ctxChange?.theme, 'light');
+
+    emitFromHost({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-cancelled',
+      params: { reason: 'user' },
+    });
+    assert.equal(received.cancelled?.reason, 'user');
+
+    // 宿主 ping 与 ui/resource-teardown 请求
+    emitFromHost({ jsonrpc: '2.0', id: 901, method: 'ping', params: {} });
+    emitFromHost({ jsonrpc: '2.0', id: 902, method: 'ui/resource-teardown', params: {} });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(received.teardownCalled, true);
+    assert.deepEqual(
+      posted.find((m) => m.id === 901),
+      { jsonrpc: '2.0', id: 901, result: {} }
+    );
+    assert.deepEqual(
+      posted.find((m) => m.id === 902),
+      { jsonrpc: '2.0', id: 902, result: { cleaned: true } }
+    );
+
+    app.close();
+    assert.equal(listeners.size, 0);
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+  }
 });
