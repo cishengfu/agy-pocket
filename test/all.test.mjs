@@ -2810,6 +2810,7 @@ test('默认清单纳管 .agy-pulse、.agy-engineer 与 .agy-teacher 并排除�
   const pulse = DEFAULT_EXTRA_DATA_DIRS.find((d) => d.id === 'agy-pulse');
   const eng = DEFAULT_EXTRA_DATA_DIRS.find((d) => d.id === 'agy-engineer');
   const teacher = DEFAULT_EXTRA_DATA_DIRS.find((d) => d.id === 'agy-teacher');
+  const porter = DEFAULT_EXTRA_DATA_DIRS.find((d) => d.id === 'agy-porter');
   assert.ok(pulse, '应默认纳管 agy-pulse');
   assert.equal(pulse.dirName, '.agy-pulse');
   for (const ex of ['secrets.json', '.write-locks', 'notify-state.json', 'state.json']) {
@@ -2821,6 +2822,11 @@ test('默认清单纳管 .agy-pulse、.agy-engineer 与 .agy-teacher 并排除�
   assert.ok(teacher, '应默认纳管 agy-teacher');
   assert.equal(teacher.dirName, '.agy-teacher');
   assert.equal(teacher.exclude.includes('.write-locks'), true);
+  assert.ok(porter, '应默认纳管 agy-porter');
+  assert.equal(porter.dirName, '.agy-porter');
+  for (const ex of ['secrets.json', 'staging', '.agy-porter.lock', 'state.json']) {
+    assert.equal(porter.exclude.includes(ex), true, `agy-porter 应排除 ${ex}`);
+  }
 
   const def = createDefaultManifest();
   for (const ex of ['.agy-backup-owner', 'l3-cursors.json', 'journal', 'works']) {
