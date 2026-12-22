@@ -3,7 +3,7 @@
   <h1>随身哈基米 · AGY Pocket</h1>
   <p>零第三方依赖、安全加密的 <strong>Google Antigravity</strong> U 盘随身转生与借机清痕还原套件</p>
   <p>
-    <img src="https://img.shields.io/badge/version-v0.4.2-blue?style=flat-square" alt="version" />
+    <img src="https://img.shields.io/badge/version-v0.5.0-blue?style=flat-square" alt="version" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="license" />
     <img src="https://img.shields.io/badge/crypto-AES--256--GCM-orange?style=flat-square" alt="crypto" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="node" />
@@ -33,7 +33,7 @@
      - 优先探测宿主机 `node.exe >= 20` 彻底解绑 U 盘，断网裸机自动将 U 盘便携 `runtime/node.exe`（及 `rclone.exe`）落盘至 `~/.agy-pocket/runtime/` 实现拔盘独立运行。
 4. **跨机零报错适配与未来扩展留门**：
    - 自动将外部 `mcp_config.json` 与**所有插件子目录内的 `mcp_config.json` / `hooks.json`**（如 `agy-memory`、`agy-scratchpad` 等）抽成 `{{USERPROFILE}}` / `{{NODE_EXE}}` 占位符并按目标机重写；
-   - 支持声明式 `capture.extraDataDirs`（默认纳入 `~/.agy-scratchpad`、`~/.agy-ctx-guard`、`~/.agy-pulse`、`~/.agy-engineer` 与 `~/.agy-teacher`，并强排 `.agy-memory/.agy-backup-owner` 与 L3 本地缓存），异机恢复与借机清痕均自动纳管增量与回滚；
+   - 支持声明式 `capture.extraDataDirs`（默认纳入 `~/.agy-scratchpad`、`~/.agy-ctx-guard`、`~/.agy-pulse`、`~/.agy-engineer`、`~/.agy-teacher` 与 `~/.agy-porter`，并强排 `.agy-memory/.agy-backup-owner`、`session-privacy.json` 与 L3 本地缓存），异机恢复与借机清痕均自动纳管增量与回滚；
    - 借机优先复用 U 盘 `runtime/node.exe`，永久换机优先探测宿主机系统 Node `>= 20`（裸机断网自动落盘至 `~/.agy-pocket/runtime/` 拔盘独立运行），并自动跳过目标机上不存在本地依赖脚本的外部 MCP 服务；同时原生支持 `runtime/git/` 便携 MinGit 探测（面板三态徽章 `node / rclone / git`），后续升级高速随身固态盘时零代码改动即可直连实时 Git。
 
 5. **可视化侧边栏控制中心（MCP App，零运行时依赖）**：
@@ -41,7 +41,11 @@
    - **插盘自动侦测、三态运行时徽章与近 24h 活跃会话提醒**：自动发现可移动 U 盘与已有 `AGY-Pocket` 移动硬盘（支持手动路径兜底），展示 `node / rclone / git` 便携运行时状态；非借机态通过仅应用可见接口静默展示近 24h 活跃会话脱敏摘要与「近 24h 有记忆 / 无新记忆」标记，临出门前一眼防漏记；
    - **差异体检 + Windows DPAPI 安全记口令 + 一键更新**：自动对比本机记忆/插件/随笔/客户端偏好白名单哈希与近期 L3 变动；支持本机 Windows `CurrentUser` DPAPI 加密记住主口令（绝不落盘明文、绝不进命令行）；刷新前试解旧保险箱防错顶，同步后支持一键打开目录与安全弹出 U 盘；
    - **借机按日期临时拉取云端 L3 原话**：借机锁定态专属卡片，诚实区分内存凭据（每次手输口令 + U 盘 `runtime/rclone.exe --config NUL`）与本地临时缓存（`~/.agy-memory/.guest-l3-cache/`，离机清痕自动抹除），支持 3/7/14/30 天快捷范围与 256 MB 安全上限；
-   - **出门前只读验包 & 借机增量一键合并归巢 & 历史归档轮转清理**：可视化勾选资产清单（含 `app_storage.json` 7 项白名单与近期 3/7 天 L3 随行开关）；出门前一键校验口令与全量 SHA-256 完整性；回到主力机后可只读预览 `guest-delta-*.agyp.enc` 差异并一键合并归巢（覆盖记忆/项目/偏好/主题页/哈基随笔前自动留 `.pre-merge.bak`，可选自动 `git push` 记忆仓）；已合并增量自动移入 `vault/merged/` 轮转保留最近 10 份，并支持一键清空历史归档。
+   - **出门前只读验包 & 借机增量一键合并归巢 & 历史归档轮转清理**：可视化勾选资产清单（含 `app_storage.json` 7 项白名单与近期 3/7 天 L3 随行开关）；出门前一键校验口令与全量 SHA-256 完整性；回到主力机后可只读预览 `guest-delta-*.agyp.enc` 差异并一键合并归巢（支持按合并单位出发加密基线三方判别消除跨机误报冲突，覆盖记忆/项目/偏好/主题页/哈基随笔前自动留 `.pre-merge.bak`，可选自动 `git push` 记忆仓）；已合并增量自动移入 `vault/merged/` 轮转保留最近 10 份，并支持一键清空历史归档。
+6. **`v0.5.0` 三方单位基线归巢合并与本机隐私表强排隔离**：
+   - **借机出发加密基线（`wrappedUnitBaselines`）**：借机降临完成后按合并单位（`projects.md` 工作区段落、`preferences.md` 偏好键、`topics/*.md` 主题页）提取内容 SHA-256 摘要，以主口令 `AES-256-GCM` 加密存入 U 盘 `host-backup/active-session.json`（零明文、宿主机与清痕后 U 盘零残留）；
+   - **归巢三方判别与多包连续演进**：主力机合并借机增量包时基于「出发基线 vs 主力机现状 vs 借机变更」做三方判别，两端并行修改不同项目/偏好/主题页时实现 0 冲突无损合并，完整支持多增量包连续归巢演进，并对不含基线的旧版增量包 100% 向后兼容回退；
+   - **`session-privacy.json` 全链路强排隔离**：将 `agy-memory` 本机单会话无痕控制表纳入主快照强排、借机降临过滤、借机增量采集排除与归巢合并忽略清单（大小写与任意目录层级均严格拦截），绝不跨机串台或覆写主力机本地无痕设置。
 
 ## 快速开始
 

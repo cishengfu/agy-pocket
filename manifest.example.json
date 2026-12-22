@@ -85,6 +85,7 @@
       "sessions.jsonl",
       "state.json",
       "l3-cursors.json",
+      "session-privacy.json",
       "journal",
       "works",
       ".guest-l3-cache",

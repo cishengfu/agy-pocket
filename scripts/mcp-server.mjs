@@ -28,9 +28,9 @@ const DEFAULT_PANEL_HTML_PATH = path.resolve(
 const PKG_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    return pkg.version || '0.3.1';
+    return pkg.version || '0.5.0';
   } catch {
-    return '0.3.1';
+    return '0.5.0';
   }
 })();
 

@@ -712,7 +712,7 @@ test('install.mjs 与 manifest 读写隔离测试 + 开源脱敏扫描', () => {
       const base = path.basename(file);
       if (base === 'README.md' || base === 'INSTALL_AGENT.md' || base === 'plugin.json') {
         text = text.replace(
-          /https:\/\/github\.com\/cishengfu\/(?:agy-(?:memory|pocket|scratchpad|pulse|ctx-guard|engineer|teacher)|farsight|haji-agy-family)\b/gi,
+          /https:\/\/github\.com\/cishengfu\/(?:agy-(?:memory|pocket|scratchpad|pulse|ctx-guard|engineer|teacher|porter)|farsight|haji-agy-family)\b/gi,
           ''
         );
       }
