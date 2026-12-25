@@ -1231,7 +1231,7 @@ function renderManifestTab(st) {
       </label>
       <label class="check-row">
         <input type="checkbox" name="localizationEnabled" ${m.capture?.localization?.enabled ? 'checked' : ''} />
-        <div><strong>Antigravity 汉化融合套件</strong><div class="muted-text">${assets.localization ? '本机已检测到汉化目录（借机模式默认跳过）' : '本机未检测到'}</div></div>
+        <div><strong>Antigravity 客户端补丁套件</strong><div class="muted-text">${assets.localization ? '本机已检测到客户端补丁目录（借机模式默认跳过）' : '本机未检测到'}</div></div>
       </label>
       <label class="check-row">
         <input type="checkbox" name="scheduledTaskEnabled" ${m.capture?.scheduledTask?.enabled ? 'checked' : ''} />

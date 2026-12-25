@@ -111,7 +111,7 @@ async function main() {
       `- 额外插件数据目录：${discovered.assets.extraDataDirs?.join(', ') || '无'}`
     );
     console.log(`- rclone 配置：${discovered.assets.rcloneConf ? '已发现' : '未发现'}`);
-    console.log(`- 汉化融合套件：${discovered.assets.localization ? '已发现' : '未发现'}`);
+    console.log(`- 客户端补丁套件：${discovered.assets.localization ? '已发现' : '未发现'}`);
     return;
   }
 

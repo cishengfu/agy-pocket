@@ -2824,7 +2824,16 @@ test('默认清单纳管 .agy-pulse、.agy-engineer 与 .agy-teacher 并排除�
   assert.equal(teacher.exclude.includes('.write-locks'), true);
   assert.ok(porter, '应默认纳管 agy-porter');
   assert.equal(porter.dirName, '.agy-porter');
-  for (const ex of ['secrets.json', 'staging', '.agy-porter.lock', 'state.json']) {
+  for (const ex of [
+    'secrets.json',
+    'staging',
+    '.agy-porter.lock',
+    'locks',
+    'logs',
+    'auto-archive',
+    'pipeline.json',
+    'state.json',
+  ]) {
     assert.equal(porter.exclude.includes(ex), true, `agy-porter 应排除 ${ex}`);
   }
 

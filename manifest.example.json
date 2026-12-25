@@ -44,6 +44,21 @@
         "id": "agy-teacher",
         "dirName": ".agy-teacher",
         "exclude": [".git", ".write-locks", "*.tmp"]
+      },
+      {
+        "id": "agy-porter",
+        "dirName": ".agy-porter",
+        "exclude": [
+          "secrets.json",
+          "staging",
+          ".agy-porter.lock",
+          "locks",
+          "logs",
+          "auto-archive",
+          "pipeline.json",
+          "state.json",
+          "*.tmp"
+        ]
       }
     ],
     "rclone": {
