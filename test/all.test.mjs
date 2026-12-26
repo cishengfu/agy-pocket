@@ -908,6 +908,16 @@ test('panel-service: 无盘提示、新改动检测、口令防呆拦截、验�
     assert.equal(noUsb.statusLevel, 'no_usb');
     assert.equal(noUsb.drives.length, 0);
 
+    const mockRemovableInspector = () => ({
+      supported: true,
+      deviceId: 'J:',
+      driveType: 2,
+      volumeName: 'TEST_USB',
+      isRemovable: true,
+      isFixedDrive: false,
+      isSystemDrive: false,
+    });
+
     // 2. 首次从面板同步（包含写入 pocket-meta.json）
     const sync1 = syncPocketFromPanel({
       destDir: pocketDir,
@@ -918,6 +928,7 @@ test('panel-service: 无盘提示、新改动检测、口令防呆拦截、验�
       env: mainHost.env,
       ghTokenReader: () => secretPat,
       exeProbe: () => mainHost.rcloneExe,
+      driveInspector: mockRemovableInspector,
     });
     assert.equal(sync1.ok, true);
     assert.equal(sync1.manifestAutoCreated, true);
@@ -947,6 +958,7 @@ test('panel-service: 无盘提示、新改动检测、口令防呆拦截、验�
       env: mainHost.env,
       ghTokenReader: () => '',
       exeProbe: () => '',
+      driveInspector: mockRemovableInspector,
     });
     assert.equal(mismatchRes.ok, false);
     assert.equal(mismatchRes.code, 'PASSPHRASE_MISMATCH');
@@ -977,6 +989,7 @@ test('panel-service: 无盘提示、新改动检测、口令防呆拦截、验�
       env: mainHost.env,
       ghTokenReader: () => '',
       exeProbe: () => '',
+      driveInspector: mockRemovableInspector,
     });
     assert.equal(forceRes.ok, true);
     assert.equal(verifyPocketVault({ pocketDir, passphrase: newPass, env: mainHost.env }).ok, true);
@@ -993,6 +1006,7 @@ test('panel-service: 无盘提示、新改动检测、口令防呆拦截、验�
       passphrase: newPass,
       sourceRoot: REPO_ROOT,
       env: mainHost.env,
+      driveInspector: mockRemovableInspector,
     });
     assert.equal(guestBlocked.ok, false);
     assert.equal(guestBlocked.code, 'GUEST_LOCKED');
@@ -1916,6 +1930,15 @@ test('安全审计回归 #10 #11 #12 #13 #21 #23: 代次绑定、损坏保险箱
       useGhToken: false,
       withRuntime: false,
       sourceRoot: REPO_ROOT,
+      driveInspector: () => ({
+        supported: true,
+        deviceId: 'J:',
+        driveType: 2,
+        volumeName: 'TEST_USB',
+        isRemovable: true,
+        isFixedDrive: false,
+        isSystemDrive: false,
+      }),
     });
     assert.equal(corruptSync.ok, false);
     assert.equal(corruptSync.code, 'VAULT_CORRUPTED');

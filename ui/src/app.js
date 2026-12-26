@@ -59,6 +59,8 @@ const state = {
   useGhToken: true,
   passphraseMismatch: false,
   vaultCorruptedMessage: '',
+  fixedDriveConfirmMessage: '',
+  systemDriveBlockedMessage: '',
   permissionError: null,
   syncResult: null,
   verifyResult: null,
@@ -98,7 +100,7 @@ const state = {
   previewSeq: 0,
 };
 
-const app = new App({ name: 'agy-pocket-panel', version: '0.5.0' }, {});
+const app = new App({ name: 'agy-pocket-panel', version: '0.5.2' }, {});
 
 function escapeHtml(raw) {
   return String(raw ?? '')
@@ -193,6 +195,8 @@ function switchSelectedDestDir(nextDir) {
   state.guestL3Result = null;
   state.passphraseMismatch = false;
   state.vaultCorruptedMessage = '';
+  state.fixedDriveConfirmMessage = '';
+  state.systemDriveBlockedMessage = '';
   state.permissionError = null;
   state.syncSeq += 1;
   state.verifySeq += 1;
@@ -339,7 +343,7 @@ function scheduleFocusRefresh() {
   }, 300);
 }
 
-async function runSync(allowPassphraseChange = false) {
+async function runSync(allowPassphraseChange = false, allowFixedDrive = false) {
   const targetDir = state.selectedDestDir;
   if (!targetDir) {
     showToast('请先插入 U 盘或指定目标目录');
@@ -349,6 +353,8 @@ async function runSync(allowPassphraseChange = false) {
   state.syncing = true;
   state.passphraseMismatch = false;
   state.vaultCorruptedMessage = '';
+  state.fixedDriveConfirmMessage = '';
+  state.systemDriveBlockedMessage = '';
   state.permissionError = null;
   state.syncResult = null;
   render();
@@ -365,6 +371,7 @@ async function runSync(allowPassphraseChange = false) {
       withRuntime: state.withRuntime,
       useGhToken: state.useGhToken,
       allowPassphraseChange,
+      allowFixedDrive,
     });
 
     if (seq !== state.syncSeq || state.selectedDestDir !== targetDir) return;
@@ -376,6 +383,14 @@ async function runSync(allowPassphraseChange = false) {
       } else if (payload.code === 'VAULT_CORRUPTED') {
         state.vaultCorruptedMessage = payload.message || 'U 盘现有保险箱损坏或无法验证';
         showToast('旧保险箱损坏或无法验证，已暂停覆盖');
+      } else if (payload.code === 'FIXED_DRIVE_CONFIRM_REQUIRED') {
+        state.fixedDriveConfirmMessage =
+          payload.message || '目标位于本地固定磁盘，请确认后再继续写入。';
+        showToast('目标为固定磁盘，已暂停等待二次确认');
+      } else if (payload.code === 'SYSTEM_DRIVE_BLOCKED') {
+        state.systemDriveBlockedMessage =
+          payload.message || '安全拦截：禁止将随身 U 盘加密包写入系统盘。';
+        showToast('已拦截写入系统盘');
       } else if (payload.code === 'PASSPHRASE_REQUIRED') {
         state.forceManualPassphrase = true;
         showToast('请先输入主口令');
@@ -1102,6 +1117,17 @@ function renderSyncTab(st) {
         }
       </div>`;
 
+  const driveGuardAlert = state.systemDriveBlockedMessage
+    ? `<div class="banner banner-danger" style="margin-top:8px;">
+        <div><strong>⛔ 已阻止写入系统盘</strong>：${escapeHtml(state.systemDriveBlockedMessage)}</div>
+      </div>`
+    : state.fixedDriveConfirmMessage
+      ? `<div class="banner banner-warn" style="margin-top:8px;">
+          <div><strong>⚠️ 检测到固定磁盘</strong>：${escapeHtml(state.fixedDriveConfirmMessage)}</div>
+          <button class="btn btn-sm btn-danger" data-action="force-sync-fixed-drive">确认写入该固定盘/移动固态盘</button>
+        </div>`
+      : '';
+
   const mismatchAlert = state.passphraseMismatch
     ? `<div class="banner banner-warn" style="margin-top:8px;">
         <div><strong>⚠️ 主口令与 U 盘旧保险箱不匹配</strong>：请先核对是否输错；如果确定要换新口令，可点右侧强制重加密覆盖。</div>
@@ -1151,6 +1177,7 @@ function renderSyncTab(st) {
           ${state.syncing ? '正在加密打包同步到 U 盘...' : isFirstPack ? '一键初始化并备份到 U 盘' : '一键更新 U 盘'}
         </button>
       </div>
+      ${driveGuardAlert}
       ${mismatchAlert}
       ${syncSuccessCard}
       <div class="action-bar">
@@ -1208,7 +1235,7 @@ function renderManifestTab(st) {
         <div class="select-row">
           <div>
             <strong>近期 L3 原话随行携带</strong>
-            <div class="muted-text">按本地自然日加密打包至 U 盘（单片 ≤ 32 MB、总量 ≤ 64 MB），出门离线可读</div>
+            <div class="muted-text">按本地自然日加密打包至 U 盘（单片 ≤ 32 MB、总量 ≤ 256 MB），出门离线可读</div>
           </div>
           <select id="sel-recent-l3-days" name="recentL3JournalDays" class="input select-inline">
             <option value="0" ${recentL3Days === 0 ? 'selected' : ''}>关闭（默认，借机按需云端拉取）</option>
@@ -1547,9 +1574,11 @@ function bindEvents() {
     } else if (action === 'forget-pass') {
       forgetSavedPassphrase();
     } else if (action === 'sync') {
-      runSync(false);
+      runSync(false, false);
     } else if (action === 'force-sync-new-pass') {
-      runSync(true);
+      runSync(true, false);
+    } else if (action === 'force-sync-fixed-drive') {
+      runSync(false, true);
     } else if (action === 'open-dir') {
       openPocketFolder();
     } else if (action === 'eject-drive') {

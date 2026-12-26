@@ -28,9 +28,9 @@ const DEFAULT_PANEL_HTML_PATH = path.resolve(
 const PKG_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    return pkg.version || '0.5.0';
+    return pkg.version || '0.5.2';
   } catch {
-    return '0.5.0';
+    return '0.5.2';
   }
 })();
 
@@ -66,7 +66,7 @@ const TOOLS = [
         },
         destDir: {
           type: 'string',
-          description: '可选目标 U 盘随身包路径（如 I:\\AGY-Pocket）。',
+          description: '可选目标 U 盘随身包路径（如 U 盘根目录下的 AGY-Pocket）。',
         },
       },
     },
@@ -120,6 +120,7 @@ const TOOLS = [
         withRuntime: { type: 'boolean' },
         useGhToken: { type: 'boolean' },
         allowPassphraseChange: { type: 'boolean' },
+        allowFixedDrive: { type: 'boolean' },
         forceInGuestMode: { type: 'boolean' },
       },
     },
@@ -355,6 +356,7 @@ async function handleToolCall(name, args = {}) {
       withRuntime: args.withRuntime,
       useGhToken: args.useGhToken,
       allowPassphraseChange: args.allowPassphraseChange,
+      allowFixedDrive: args.allowFixedDrive === true,
       forceInGuestMode: args.forceInGuestMode,
       sessionPassphrase,
     });
