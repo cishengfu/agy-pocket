@@ -3,12 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { isSafeAbsoluteDirString, parseJsonText } from '../lib/shared-utils.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function parseArgs(argv) {
   let targetDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-pocket');
-  let dataDir = path.join(os.homedir(), '.agy-pocket');
+  let dataDir;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -89,6 +90,32 @@ export function resolveNodeRuntime(env = process.env, execPath = process.execPat
   };
 }
 
+function readInstallConfig(file) {
+  if (!fs.existsSync(file)) return {};
+  try {
+    const cfg = parseJsonText(fs.readFileSync(file, 'utf8'));
+    const server = cfg?.mcpServers?.['agy-pocket'];
+    for (const obj of [cfg, cfg?.mcpServers, server, server?.env, server?.tools]) {
+      if (obj !== undefined && (!obj || typeof obj !== 'object' || Array.isArray(obj))) throw new Error();
+    }
+    return cfg;
+  } catch {
+    throw new Error('无法安全合并已有 mcp_config.json，请检查文件格式或读取权限，已保留原安装');
+  }
+}
+
+function resolveDataDir(explicit, previous) {
+  if (explicit !== undefined) return path.resolve(explicit);
+  if (previous === undefined) return path.join(os.homedir(), '.agy-pocket');
+  if (!isSafeAbsoluteDirString(previous) || previous !== previous.trim() ||
+      path.resolve(previous) === path.parse(previous).root ||
+      (process.platform === 'win32' && !/^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/])/.test(previous)) ||
+      (fs.existsSync(previous) && !fs.statSync(previous).isDirectory())) {
+    throw new Error('已有 AGY_POCKET_HOME 绑定无效，请显式指定 --data-dir 后重试');
+  }
+  return previous;
+}
+
 /**
  * 将 agy-pocket 插件壳（含 MCP Server 与单文件侧边栏 UI）安装到 ~/.gemini/config/plugins/agy-pocket，
  * 并幂等初始化 ~/.agy-pocket/。
@@ -97,42 +124,41 @@ export function resolveNodeRuntime(env = process.env, execPath = process.execPat
 export function installPlugin(opts = {}) {
   const targetDir =
     opts.targetDir || path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-pocket');
-  const dataDir = opts.dataDir || path.join(os.homedir(), '.agy-pocket');
-
-  const [source, target, data] = [REPO_ROOT, targetDir, dataDir].map(dir => physicalPath(path.resolve(dir)));
-  for (const [a, b] of [[source, target], [target, data], [source, data]]) {
-    if (contains(a, b) || contains(b, a)) throw new Error('插件源、安装目标及个人清单目录必须各自独立');
-  }
+  const [source, target] = [REPO_ROOT, targetDir].map(dir => physicalPath(path.resolve(dir)));
   if (fs.existsSync(target) && fs.readdirSync(target).length) {
     const manifest = targetFile(target, 'plugin.json');
     let name;
     try { name = JSON.parse(fs.readFileSync(manifest, 'utf8')).name; } catch {}
     if (name !== 'agy-pocket') throw new Error('非空目标没有 agy-pocket 安装清单，已保留原目录');
   }
+  const configFile = targetFile(target, 'mcp_config.json');
+  const mcpConfig = readInstallConfig(configFile);
+  const servers = mcpConfig.mcpServers ??= {};
+  const previous = servers['agy-pocket'] || {};
+  const dataDir = resolveDataDir(opts.dataDir, previous.env?.AGY_POCKET_HOME);
+  const data = physicalPath(dataDir);
+  for (const [a, b] of [[source, target], [target, data], [source, data]]) {
+    if (contains(a, b) || contains(b, a)) throw new Error('插件源、安装目标及个人清单目录必须各自独立');
+  }
   const files = collectInstallFiles().map(name => ({
     src: path.join(REPO_ROOT, name), dest: targetFile(target, name),
   }));
-  const configFile = targetFile(target, 'mcp_config.json');
   fs.mkdirSync(dataDir, { recursive: true });
   for (const { src, dest } of files) atomicWriteFile(dest, fs.readFileSync(src));
 
   // 生成已解析本机绝对路径的 mcp_config.json（跨机时由 rebirth.mjs 自动重写）
   const runtime = resolveNodeRuntime();
   const mcpServerPath = path.join(targetDir, 'scripts', 'mcp-server.mjs');
-  const mcpConfig = {
-    mcpServers: {
-      'agy-pocket': {
-        command: runtime.mcpCommand,
-        args: [mcpServerPath],
-        env: {
-          AGY_POCKET_HOME: dataDir,
-          ...runtime.mcpEnvExtra,
-        },
-        tools: {
-          pocket_panel: { eager: false },
-          pocket_status: { eager: false },
-        },
-      },
+  const { ELECTRON_RUN_AS_NODE: _oldRuntime, ...env } = previous.env || {};
+  servers['agy-pocket'] = {
+    ...previous,
+    command: runtime.mcpCommand,
+    args: [mcpServerPath],
+    env: { ...env, AGY_POCKET_HOME: dataDir, ...runtime.mcpEnvExtra },
+    tools: {
+      ...previous.tools,
+      pocket_panel: { ...previous.tools?.pocket_panel, eager: false },
+      pocket_status: { ...previous.tools?.pocket_status, eager: false },
     },
   };
   atomicWriteFile(configFile, JSON.stringify(mcpConfig, null, 2) + '\n');

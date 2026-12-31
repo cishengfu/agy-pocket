@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { discoverLocalProfile, packPocket } from '../lib/collector.mjs';
+import { discoverLocalProfile, getPackBlocker, packPocket } from '../lib/collector.mjs';
 import {
   DEFAULT_KEEP_MERGED,
   applyDeltaMerge,
@@ -10,26 +10,44 @@ import {
   planDeltaMerge,
   pruneMergedDeltas,
 } from '../lib/delta-merge.mjs';
-import { getActiveSessionPath, getGuestLockPath, restoreHostAndClean } from '../lib/guest-guard.mjs';
+import { getActiveSessionPath, getGuestLockPath, promptCleanOptions, restoreHostAndClean } from '../lib/guest-guard.mjs';
 import { getManifestPath, readManifest, writeManifest } from '../lib/manifest.mjs';
 import { resolveEnv } from '../lib/paths.mjs';
 import { descendPocket } from '../lib/rebirth.mjs';
 
 function parseCliArgs(argv) {
   const [cmd = 'help', ...rest] = argv;
+  const options = {
+    help: [], '--help': [], '-h': [],
+    init: ['force'],
+    pack: ['dest', 'passphrase', 'confirm-passphrase', 'use-gh-token', 'github-token', 'no-runtime', 'with-runtime'],
+    status: ['pocket'],
+    descend: ['pocket', 'mode', 'source', 'passphrase', 'include-localization', 'skip-task'],
+    clean: ['pocket', 'passphrase', 'force', 'discard-delta'],
+    merge: ['pocket', 'passphrase', 'dry-run', 'git-push', 'keep-merged'],
+    'clean-merged': ['pocket', 'keep'],
+  };
+  if (!Object.hasOwn(options, cmd)) throw new Error('未知命令，请运行 help 查看用法');
+  const withValue = new Set(['pocket', 'dest', 'passphrase', 'github-token', 'mode', 'source', 'keep', 'keep-merged']);
   const flags = {};
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i];
-    if (!tok.startsWith('--')) continue;
-    const key = tok.slice(2);
-    const next = rest[i + 1];
-    if (next && !next.startsWith('--')) {
-      flags[key] = next;
-      i += 1;
-    } else {
-      flags[key] = true;
+    const eq = tok.indexOf('=');
+    const key = tok.slice(2, eq < 0 ? undefined : eq);
+    if (!tok.startsWith('--') || !options[cmd].includes(key)) {
+      throw new Error(`${cmd} 收到未知参数，请运行 help 查看用法`);
     }
+    if (Object.hasOwn(flags, key)) throw new Error(`重复参数 --${key}`);
+    if (!withValue.has(key)) {
+      if (eq >= 0) throw new Error(`--${key} 是开关，不接受参数值`);
+      flags[key] = true;
+      continue;
+    }
+    const value = eq < 0 ? rest[++i] : tok.slice(eq + 1);
+    if (!value?.trim() || (eq < 0 && value.startsWith('--'))) throw new Error(`--${key} 缺少参数值`);
+    flags[key] = value;
   }
+  if (flags['discard-delta'] && flags.passphrase) throw new Error('不能同时指定 --discard-delta 和 --passphrase');
   return { cmd, flags };
 }
 
@@ -120,6 +138,8 @@ async function main() {
     if (!destDir) {
       throw new Error('请通过 --dest <目录> 指定 U 盘输出目录');
     }
+    const blocker = getPackBlocker(path.resolve(destDir), env);
+    if (blocker) throw new Error(blocker.message);
     const manifest = readManifest(env) || discoverLocalProfile(env).manifest;
     let passphrase;
     if (typeof flags.passphrase === 'string') {
@@ -202,13 +222,12 @@ async function main() {
   if (cmd === 'clean') {
     const pocketDir = String(flags.pocket || '').trim();
     if (!pocketDir) throw new Error('请通过 --pocket <U盘目录> 指定随身包路径');
-    const passphrase =
-      typeof flags.passphrase === 'string'
-        ? flags.passphrase
-        : await promptHidden('请输入主口令保存增量记忆（回车跳过）: ');
+    const cleanOptions = flags['discard-delta'] || flags.passphrase
+      ? { discardDelta: flags['discard-delta'], passphrase: flags.passphrase }
+      : await promptCleanOptions(promptHidden);
     const res = restoreHostAndClean({
       pocketDir,
-      passphrase: passphrase || undefined,
+      ...cleanOptions,
       force: flags.force === true,
       env,
     });
@@ -255,8 +274,8 @@ async function main() {
   if (cmd === 'clean-merged') {
     const pocketDir = String(flags.pocket || '').trim();
     if (!pocketDir) throw new Error('请通过 --pocket <U盘目录> 指定随身包路径');
-    const keep =
-      flags.keep !== undefined ? parseNonNegativeIntStrict(flags.keep, '--keep') : 0;
+    if (flags.keep === undefined) throw new Error('请显式指定 --keep <N>，清空历史归档须传 --keep 0');
+    const keep = parseNonNegativeIntStrict(flags.keep, '--keep');
     const res = pruneMergedDeltas(pocketDir, { keep });
     console.log(JSON.stringify(res, null, 2));
     return;
@@ -267,9 +286,9 @@ async function main() {
   console.log('  node scripts/cli.mjs pack --dest <目录> [--with-runtime] [--use-gh-token] [--passphrase <口令>]');
   console.log('  node scripts/cli.mjs status [--pocket <目录>]');
   console.log('  node scripts/cli.mjs descend --pocket <目录> [--mode guest|permanent] [--source auto|offline|online]');
-  console.log('  node scripts/cli.mjs clean --pocket <目录> [--force]');
+  console.log('  node scripts/cli.mjs clean --pocket <目录> [--force] [--passphrase <口令> | --discard-delta]');
   console.log('  node scripts/cli.mjs merge --pocket <目录> [--dry-run] [--git-push] [--keep-merged <N>] [--passphrase <口令>]');
-  console.log('  node scripts/cli.mjs clean-merged --pocket <目录> [--keep <N>]');
+  console.log('  node scripts/cli.mjs clean-merged --pocket <目录> --keep <N>（清空须显式传 0）');
 }
 
 main().catch((err) => {

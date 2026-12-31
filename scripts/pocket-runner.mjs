@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import { getActiveSessionPath, restoreHostAndClean } from '../lib/guest-guard.mjs';
+import { getActiveSessionPath, getGuestLockPath, promptCleanOptions, restoreHostAndClean } from '../lib/guest-guard.mjs';
 import { descendPocket } from '../lib/rebirth.mjs';
 
 function promptLine(question) {
@@ -115,23 +115,23 @@ async function runDescendInteractive(pocketDir) {
   console.log('\n现在请重新打开或重启一次 Antigravity 即可无缝开干！');
 }
 
-async function runCleanInteractive(pocketDir) {
+async function runCleanInteractive(pocketDir, discardDelta) {
   console.log('====================================================');
   console.log('  随身哈基米 · AGY Pocket — 借机结束一键清痕还原');
   console.log('====================================================\n');
   console.log('提示：请先完全退出 Antigravity 客户端，避免后台插件进程占用文件导致还原受阻。\n');
 
   const activeFile = getActiveSessionPath(pocketDir);
-  if (!fs.existsSync(activeFile)) {
+  if (!fs.lstatSync(activeFile, { throwIfNoEntry: false })) {
+    if (fs.lstatSync(getGuestLockPath(), { throwIfNoEntry: false })) {
+      throw new Error('宿主借机锁仍在，当前包没有活动记录，请换回原随身包清痕');
+    }
     console.log('未发现待清理的借机会话记录（active-session.json），宿主已是干净状态。');
     return;
   }
 
-  const passphrase = await promptHidden('请输入主口令以加密保存借机期间新记忆（直接回车则跳过保存仅清痕）: ');
-  const res = restoreHostAndClean({
-    pocketDir,
-    passphrase: passphrase || undefined,
-  });
+  const options = discardDelta ? { discardDelta: true } : await promptCleanOptions(promptHidden);
+  const res = restoreHostAndClean({ pocketDir, ...options });
 
   console.log('\n✅ 清痕与宿主还原全部完成！');
   console.log(`- 已还原宿主原始条目：${res.restoredEntryCount} 个`);
@@ -145,7 +145,11 @@ async function runCleanInteractive(pocketDir) {
 }
 
 async function main() {
-  const [action, rawPocketDir] = process.argv.slice(2);
+  const [action, rawPocketDir, option, ...rest] = process.argv.slice(2);
+  if (rest.length || rawPocketDir?.startsWith('--') ||
+      (option !== undefined && (action !== 'clean' || option !== '--discard-delta'))) {
+    throw new Error('参数错误，只有 clean <pocketDir> 后可加 --discard-delta');
+  }
   const pocketDir = path.resolve(rawPocketDir || process.cwd());
 
   if (action === 'descend') {
@@ -153,11 +157,11 @@ async function main() {
     return;
   }
   if (action === 'clean') {
-    await runCleanInteractive(pocketDir);
+    await runCleanInteractive(pocketDir, option === '--discard-delta');
     return;
   }
 
-  console.error('用法: node pocket-runner.mjs <descend|clean> <pocketDir>');
+  console.error('用法: node pocket-runner.mjs <descend|clean> <pocketDir> [--discard-delta]');
   process.exit(1);
 }
 

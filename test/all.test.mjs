@@ -1281,7 +1281,8 @@ test('delta-merge: 核心去重合并、墓碑事件、防杂文件、.pre-merge
       },
     });
     assert.equal(mergeRes.ok, true);
-    assert.equal(mergeRes.archivedFiles.length, 2);
+    assert.deepEqual(mergeRes.archivedFiles, ['guest-delta-20261129-001000.agyp.enc']);
+    assert.match(mergeRes.warnings.join('\n'), /待处理区.*010000/);
     assert.equal(mergeRes.gitSync.attempted, true);
     assert.equal(mergeRes.gitSync.ok, false);
     assert.equal(mergeRes.warnings.some((w) => w.includes('network timeout')), true);
@@ -1343,11 +1344,21 @@ test('delta-merge: 核心去重合并、墓碑事件、防杂文件、.pre-merge
       false
     );
 
-    // 4. 增量包已移入 vault/merged/，再次预演为空（幂等）
+    // 4. 仅无冲突包归档，重试不重复写入。手工取回冲突稿后，余包才可归档。
     assert.equal(fs.existsSync(path.join(pocketDir, 'vault', 'merged', 'guest-delta-20261129-001000.agyp.enc')), true);
-    assert.equal(fs.existsSync(path.join(pocketDir, 'vault', 'merged', 'guest-delta-20261129-010000.agyp.enc')), true);
+    const pending = path.join(pocketDir, 'vault', 'guest-delta-20261129-010000.agyp.enc');
+    const topic = 'memory/topics/同日冲突主题.md';
+    const guestDraft = unpackBufferToEntries(decryptBuffer(fs.readFileSync(pending), passphrase))
+      .entries.find(entry => entry.relPath === topic);
+    assert.match(guestDraft.data.toString(), /借机版本另一段话B/);
     const secondPlan = planDeltaMerge({ pocketDir, passphrase, env: mainHost.env });
-    assert.equal(secondPlan.empty, true);
+    assert.equal(secondPlan.summary.deltaCount, 1);
+    assert.equal(secondPlan.summary.totalAdd + secondPlan.summary.totalUpdate, 0);
+    assert.equal(secondPlan.summary.conflictsKeptLocal, 1);
+    fs.writeFileSync(path.join(memDir, 'topics', '同日冲突主题.md'), guestDraft.data);
+    assert.deepEqual(applyDeltaMerge({ pocketDir, passphrase, env: mainHost.env }).archivedFiles, [path.basename(pending)]);
+    assert.equal(fs.existsSync(path.join(pocketDir, 'vault', 'merged', path.basename(pending))), true);
+    assert.equal(planDeltaMerge({ pocketDir, passphrase, env: mainHost.env }).empty, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1649,7 +1660,7 @@ test('安全审计回归 #1 #2 #4 #5: 宿主原备加密清理、错误口令拦
   }
 });
 
-test('安全审计回归 #1(无口令还原): 借机跳过保存增量直接回车不输口令仍可加密还原宿主', () => {
+test('安全审计回归 #1(无口令还原): 借机仅明确放弃保存增量后才可无口令还原宿主', () => {
   const dir = makeTempDir('agyp-audit-nokey-clean-');
   try {
     const mainHost = buildSimulatedMainHost(path.join(dir, 'main-pc'));
@@ -1679,7 +1690,8 @@ test('安全审计回归 #1(无口令还原): 借机跳过保存增量直接回�
     };
 
     descendPocket({ pocketDir, passphrase, mode: 'guest', source: 'offline', env: guestEnv });
-    const cleanRes = restoreHostAndClean({ pocketDir, env: guestEnv });
+    assert.throws(() => restoreHostAndClean({ pocketDir, env: guestEnv }), /--discard-delta/);
+    const cleanRes = restoreHostAndClean({ pocketDir, env: guestEnv, discardDelta: true });
     assert.equal(cleanRes.ok, true);
     assert.equal(
       JSON.parse(fs.readFileSync(path.join(guestHome, '.gemini', 'config', 'config.json'), 'utf8')).friend,
@@ -2043,8 +2055,8 @@ test('二轮复审终版加固回归: deploying防误带私记、清理暂存目
     const pocketDir = path.join(dir, 'usb-pocket');
     const passphrase = 'Round2Pass#2026';
 
-    // 先在 U 盘模拟遗留一版旧版明文 host-OLD.agyp，打包刷新应自动清理
-    fs.mkdirSync(path.join(pocketDir, 'host-backup'), { recursive: true });
+    // 先生成确属随身包的旧目录，模拟遗留旧版明文 host-OLD.agyp，刷新时仍须清理
+    packPocket({ manifest: mainHost.manifest, passphrase, destDir: pocketDir, env: mainHost.env });
     fs.writeFileSync(path.join(pocketDir, 'host-backup', 'host-OLDPC-20260101.agyp'), 'OLD_PLAIN', 'utf8');
 
     const ghManifest = createDefaultManifest();
