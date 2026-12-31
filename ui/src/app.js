@@ -100,7 +100,7 @@ const state = {
   previewSeq: 0,
 };
 
-const app = new App({ name: 'agy-pocket-panel', version: '0.5.2' }, {});
+const app = new App({ name: 'agy-pocket-panel', version: '0.5.3' }, {});
 
 function escapeHtml(raw) {
   return String(raw ?? '')
